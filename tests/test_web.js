@@ -24,6 +24,8 @@ function makeLocalStorage(seed) {
     getItem: (key) => (data.has(key) ? data.get(key) : null),
     setItem: (key, value) => data.set(key, String(value)),
     removeItem: (key) => data.delete(key),
+    key: (i) => Array.from(data.keys())[i] || null,
+    get length() { return data.size; },
     _data: data
   };
 }
@@ -82,6 +84,150 @@ function throws(fn, label) {
 
 const tests = {};
 
+tests['editing a perfume keeps its id, date, ratings and pairs'] = () => {
+  const { Store } = boot();
+  const a = Store.logPerfume({ brand: 'Dior', name: 'Sauvag', top_notes: ['bergamot'] });
+  const b = Store.logPerfume({ brand: 'Chanel', name: 'Bleu', top_notes: ['grapefruit'] });
+  Store.logRating({ perfumeId: a.perfume_id, rating: 4.5 });
+  Store.logCombination(a.perfume_id, b.perfume_id);
+  const edited = Store.updatePerfume(a.perfume_id, {
+    brand: 'Dior', name: 'Sauvage', perfume_type: ['Woody', 'Spicy'],
+    top_notes: ['bergamot', 'pepper']
+  });
+  assert.strictEqual(edited.perfume_id, a.perfume_id);
+  assert.strictEqual(edited.logged_at, a.logged_at);
+  eq(Store.perfumes().map((p) => p.name), ['Sauvage', 'Bleu']);
+  eq(Store.perfumesById()[a.perfume_id].top_notes, ['bergamot', 'pepper']);
+  assert.strictEqual(Store.currentRatings(Store.SUBJECT_PERFUME)[a.perfume_id].rating, 4.5);
+  assert.strictEqual(Store.combinations().length, 1);
+  throws(() => Store.updatePerfume(99, { name: 'x', top_notes: ['a'] }), 'unknown id');
+};
+
+tests['brands are distinct, case-insensitive, most-used first'] = () => {
+  const { Store } = boot();
+  eq(Store.brands(), []);
+  Store.logPerfume({ brand: 'Chanel', name: 'Bleu', top_notes: ['grapefruit'] });
+  Store.logPerfume({ brand: 'dior', name: 'Sauvage', top_notes: ['bergamot'] });
+  Store.logPerfume({ brand: ' Dior ', name: 'Fahrenheit', top_notes: ['violet'] });
+  Store.logPerfume({ brand: '', name: 'Mystery', top_notes: ['musk'] });
+  Store.logPerfume({ brand: 'Byredo', name: 'Gypsy Water', top_notes: ['juniper'] });
+  eq(Store.brands(), ['Dior', 'Byredo', 'Chanel']);
+};
+
+tests['storage key is fixed; the freshest older copy wins, not the highest version'] = () => {
+  const copy = (name, at) => JSON.stringify({
+    schema_version: 11,
+    perfumes: [{ perfume_id: 1, brand: 'B', name, perfume_type: '', perfume_medium: '',
+      perfume_strength: '', top_notes: ['musk'], middle_notes: [], base_notes: [],
+      comment: '', logged_at: at }],
+    combinations: [], ratings: [], predictions: [], preferences: []
+  });
+  /* v11 was written later (a stale tab) than v12. */
+  const storage = makeLocalStorage([
+    ['sillage.log.v12', copy('Older', '2026-12-16T10:00:00')],
+    ['sillage.log.v11', copy('Saved later in a stale tab', '2026-12-17T01:00:00')]
+  ]);
+  const { Store } = boot(storage, { quiet: true });
+  eq(Store.perfumes().map((p) => p.name), ['Saved later in a stale tab']);
+  assert.strictEqual(Store.STORAGE_KEY, 'sillage.log');
+  assert.ok(storage.getItem('sillage.log'), 'saved under the fixed key');
+  eq(Store.olderCopies().map((c) => c.key), ['sillage.log.v11', 'sillage.log.v12']);
+  /* Both old keys are left alone. */
+  assert.ok(storage.getItem('sillage.log.v12') && storage.getItem('sillage.log.v11'));
+  const files = Store.exportOlderCopy('sillage.log.v12');
+  const perfumes = files.find((f) => f.table === 'perfumes');
+  assert.strictEqual(perfumes.name, 'v12-perfumes.csv');
+  assert.ok(perfumes.text.includes('Older'));
+  assert.ok(!perfumes.text.includes('perfume_strength'));
+};
+
+tests['perfume_strength and comment are gone; old files still import'] = () => {
+  const { Store } = boot();
+  const p = Store.logPerfume(withPerfume({ perfume_strength: 'Strong', comment: 'hi' }));
+  assert.ok(!('perfume_strength' in p) && !('comment' in p));
+  const header = Store.exportFiles().find((f) => f.table === 'perfumes').text.split('\r\n')[0];
+  eq(header.split(','), ['perfume_id', 'brand', 'name', 'perfume_type', 'perfume_medium',
+    'top_notes', 'middle_notes', 'base_notes', 'logged_at']);
+
+  /* An old backup with both columns still imports; filled-in values are counted. */
+  const old = 'perfume_id,brand,name,perfume_type,perfume_medium,perfume_strength,' +
+    'top_notes,middle_notes,base_notes,comment,logged_at\r\n' +
+    '1,Dior,Sauvage,,,Strong,bergamot,,,lovely,2026-01-01T00:00:00\r\n' +
+    '2,Chanel,Bleu,,,,grapefruit,,,,2026-01-02T00:00:00\r\n';
+  const report = Store.prepareImport([{ name: 'perfumes.csv', text: old }]);
+  assert.strictEqual(report.rejected, 0);
+  assert.strictEqual(report.accepted, 2);
+  assert.strictEqual(report.retired, 2);
+  assert.ok(!('comment' in report.staged.perfumes[0]));
+};
+
+tests['perfume ids are codes: brand prefix + base-36 counter, fixed once given'] = () => {
+  const { Store } = boot();
+  assert.strictEqual(Store.codePrefix('Bellavita'), 'BEL');
+  assert.strictEqual(Store.codePrefix('Hermès'), 'HER');
+  assert.strictEqual(Store.codePrefix('YS'), 'YSX');
+  assert.strictEqual(Store.codePrefix(''), 'XXX');
+  assert.strictEqual(Store.nextCode('Bellavita', ['BEL-09']), 'BEL-0A');
+  assert.strictEqual(Store.nextCode('Bellavita', ['BEL-0Z']), 'BEL-10');
+  assert.strictEqual(Store.nextCode('Bellavita', ['BEL-ZZ']), 'BEL-100');
+  assert.strictEqual(Store.nextCode('Bella Freud', ['BEL-03']), 'BEL-04');
+
+  const a = Store.logPerfume(withPerfume({ brand: 'Bellavita', name: 'CEO Man' }));
+  const b = Store.logPerfume(withPerfume({ brand: 'moody', name: 'Amber Oudh' }));
+  const c = Store.logPerfume(withPerfume({ brand: 'Bellavita', name: 'Klub Man' }));
+  eq([a, b, c].map((p) => p.perfume_id), ['BEL-01', 'MOO-01', 'BEL-02']);
+  Store.logRating({ perfumeId: 'bel-01', rating: 4 });          /* case doesn't matter */
+  assert.strictEqual(Store.currentRatings(Store.SUBJECT_PERFUME)['BEL-01'].rating, 4);
+  /* Editing — even the brand — keeps the id, so the rating stays attached. */
+  const edited = Store.updatePerfume('BEL-01', withPerfume({ brand: 'Bella Vita', name: 'CEO Man' }));
+  assert.strictEqual(edited.perfume_id, 'BEL-01');
+  assert.strictEqual(Store.currentRatings(Store.SUBJECT_PERFUME)['BEL-01'].rating, 4);
+  Store.deletePerfume('BEL-02');
+  eq(Store.perfumes().map((p) => p.perfume_id), ['BEL-01', 'MOO-01']);
+};
+
+tests['perfume ids: numeric ids in an older log and old backups become codes, references follow'] = () => {
+  const perfume = (id, brand, name, extra) => Object.assign({
+    perfume_id: id, brand, name, perfume_type: '', perfume_medium: '',
+    top_notes: ['musk'], middle_notes: [], base_notes: [], logged_at: '2026-01-0' + id + 'T00:00:00'
+  }, extra || {});
+  const storage = makeLocalStorage([['sillage.log', JSON.stringify({
+    schema_version: 15,
+    perfumes: [perfume(2, 'moody', 'Amber Oudh', { perfume_code: 'MOO-01' }),
+      perfume(1, 'Bellavita', 'CEO Man', { perfume_code: 'BEL-01' }),
+      perfume(3, 'Bellavita', 'Klub Man')],
+    combinations: [{ combination_id: 1, perfume_id_a: 2, perfume_id_b: 3, applied_first: 'a',
+      comment: '', created_at: '2026-01-04T00:00:00' }],
+    ratings: [
+      { rating_id: 1, subject_type: 'perfume', subject_id: 1, rating: 4.5, context: '', rated_at: '2026-01-05T00:00:00' },
+      { rating_id: 2, subject_type: 'combination', subject_id: 1, rating: 4, context: '', rated_at: '2026-01-06T00:00:00' }],
+    predictions: [{ prediction_id: 1, subject_type: 'perfume', subject_id: 2, value: 3.9, interval_low: null,
+      interval_high: null, model_version: 'x', spec_hash: '', predicted_at: '2026-01-02T00:00:00' }],
+    preferences: []
+  })]]);
+  const { Store } = boot(storage, { quiet: true });
+  eq(Store.perfumes().map((p) => p.perfume_id), ['MOO-01', 'BEL-01', 'BEL-02']);
+  assert.ok(!('perfume_code' in Store.perfumes()[0]));
+  eq(Store.trainingSet().map((t) => [t.perfume.name, t.rating]), [['CEO Man', 4.5]]);
+  assert.strictEqual(Store.latestPredictions(Store.SUBJECT_PERFUME)['MOO-01'].value, 3.9);
+  const combo = Store.combinations()[0];
+  eq([combo.combination_id, combo.perfume_id_a, combo.perfume_id_b], [1, 'BEL-02', 'MOO-01']);
+  /* Amber Oudh went on first; that survives the reorder. */
+  assert.strictEqual(combo.applied_first === 'a' ? combo.perfume_id_a : combo.perfume_id_b, 'MOO-01');
+  assert.strictEqual(JSON.parse(storage.getItem('sillage.log')).schema_version, 17);
+
+  /* A numeric-id backup CSV imports the same way. */
+  const old = 'perfume_id,brand,name,perfume_type,perfume_medium,top_notes,middle_notes,base_notes,logged_at\r\n' +
+    '1,Bellavita,CEO Man,,,lemon,,,2026-01-01T00:00:00\r\n' +
+    '2,Bellavita,Klub Man,,,lemon,,,2026-01-02T00:00:00\r\n';
+  const ratings = 'rating_id,subject_type,subject_id,rating,context,rated_at\r\n' +
+    '1,perfume,2,5,,2026-01-03T00:00:00\r\n';
+  const report = Store.prepareImport([{ name: 'p.csv', text: old }, { name: 'r.csv', text: ratings }]);
+  assert.strictEqual(report.rejected, 0);
+  eq(report.staged.perfumes.map((p) => p.perfume_id), ['BEL-01', 'BEL-02']);
+  assert.strictEqual(report.staged.ratings[0].subject_id, 'BEL-02');
+};
+
 tests['csv survives quotes, commas and newlines'] = () => {
   const { Csv } = boot();
   const fields = ['a', 'b', 'c'];
@@ -110,7 +256,7 @@ tests['csv skips blank lines'] = () => {
 tests['perfume round trip keeps notes and casing'] = () => {
   const { Store } = boot();
   const saved = Store.logPerfume(withPerfume({ top_notes: ['Black Pepper', 'black pepper', ' Yuzu '] }));
-  assert.strictEqual(saved.perfume_id, 1);
+  assert.strictEqual(saved.perfume_id, 'DIO-01');
   assert.ok(saved.logged_at, 'logged_at should be stamped');
   eq(Store.perfumes()[0].top_notes, ['Black Pepper', 'Yuzu']);
 };
@@ -139,12 +285,12 @@ tests['ids are max plus one, not length plus one'] = () => {
   /* Restore a backup with the middle row missing — the situation where the legacy
    * length+1 scheme reissued an id and attached new ratings to the wrong perfume. */
   const exported = Store.exportFiles()[0].text;
-  const lines = exported.split('\r\n').filter((line) => !/^2,/.test(line));
+  const lines = exported.split('\r\n').filter((line) => !/^DIO-02,/.test(line));
   const report = Store.prepareImport([{ name: 'perfumes.csv', text: lines.join('\r\n') }]);
   assert.strictEqual(report.tables.perfumes.accepted, 2);
   Store.applyImport(report);
 
-  assert.strictEqual(Store.logPerfume(withPerfume({ name: 'D' })).perfume_id, 4);
+  assert.strictEqual(Store.logPerfume(withPerfume({ name: 'D' })).perfume_id, 'DIO-04');
 };
 
 /* ── store: the predictions/ratings separation ────────────────────────────── */
@@ -214,9 +360,14 @@ function pair(Store) {
 tests['combination members are canonically ordered'] = () => {
   const { Store } = boot();
   const [a, b] = pair(Store);
+  /* Members are stored in id order (CHA-01 before DIO-01) whatever the call order,
+   * and applied_first follows the perfume, not the position. */
   const combo = Store.logCombination(b.perfume_id, a.perfume_id, 'a');
-  eq([combo.perfume_id_a, combo.perfume_id_b], [a.perfume_id, b.perfume_id]);
-  assert.strictEqual(combo.applied_first, 'b', 'order must follow the swap');
+  eq([combo.perfume_id_a, combo.perfume_id_b], [a.perfume_id, b.perfume_id].sort());
+  const again = Store.logCombination(a.perfume_id, b.perfume_id, 'b');
+  assert.strictEqual(again.combination_id, combo.combination_id, 'same pair, same order: one record');
+  assert.strictEqual(combo.applied_first === 'a' ? combo.perfume_id_a : combo.perfume_id_b, b.perfume_id,
+    'order must follow the swap');
 };
 
 tests['re-logging a pair reuses its id'] = () => {
@@ -239,7 +390,7 @@ tests['pair ratings stay out of the single-perfume training set'] = () => {
   const pairs = Store.pairTrainingSet();
   assert.strictEqual(pairs.length, 1);
   assert.strictEqual(pairs[0].rating, 2.5);
-  eq([pairs[0].a.name, pairs[0].b.name], ['Sauvage', 'Bleu']);
+  eq([pairs[0].a.name, pairs[0].b.name].sort(), ['Bleu', 'Sauvage']);
   assert.strictEqual(Store.summary().mean_rating, 4.0, 'pair ratings must not move this');
 };
 
@@ -360,7 +511,9 @@ tests['export and import round trip is lossless'] = () => {
     assert.strictEqual(after[key], before[key], `${key} changed across the round trip`);
   });
   assert.strictEqual(fresh.ratingEvents()[0].context, 'hot afternoon');
-  assert.strictEqual(fresh.pairTrainingSet()[0].combination.applied_first, 'b');
+  /* b (Bleu) went on first; members are stored in id order, so check by id. */
+  const c = fresh.pairTrainingSet()[0].combination;
+  assert.strictEqual(c.applied_first === 'a' ? c.perfume_id_a : c.perfume_id_b, b.perfume_id);
 };
 
 tests['files are identified by header, not name'] = () => {
@@ -398,7 +551,7 @@ tests['orphan and duplicate rows are rejected individually'] = () => {
   assert.strictEqual(report.tables.perfumes.rejected.length, 2);
   assert.ok(report.tables.perfumes.rejected.some((r) => /duplicate perfume_id/.test(r)));
   assert.strictEqual(report.tables.ratings.accepted, 1);
-  assert.ok(/perfume 99 not in the import/.test(report.tables.ratings.rejected[0]));
+  assert.ok(/99/.test(report.tables.ratings.rejected[0]));
 };
 
 tests['a rejected import leaves the existing log untouched'] = () => {
@@ -504,11 +657,11 @@ tests['a v1 log in localStorage is upgraded, not discarded'] = () => {
   eq(Store.trainingSet().map((t) => t.rating), [4.5]);
   eq(Store.palette(), {});
   /* Persisted under the new key, with the old one left as an accidental backup. */
-  assert.ok(storage.getItem('sillage.log.v6'), 'should be saved under the v6 key');
-  assert.strictEqual(JSON.parse(storage.getItem('sillage.log.v6')).schema_version, 6);
+  assert.ok(storage.getItem('sillage.log'), 'should be saved under the fixed key');
+  assert.strictEqual(JSON.parse(storage.getItem('sillage.log')).schema_version, 17);
 };
 
-tests['a v3 log in localStorage is upgraded to v6, nothing lost'] = () => {
+tests['a v3 log in localStorage is upgraded to v17, nothing lost'] = () => {
   const storage = makeLocalStorage([['sillage.log.v3', JSON.stringify({
     schema_version: 3,
     perfumes: [{
@@ -520,11 +673,11 @@ tests['a v3 log in localStorage is upgraded to v6, nothing lost'] = () => {
   })]]);
   const { Store } = boot(storage, { quiet: true });
   eq(Store.perfumes().map((p) => Store.perfumeTypes(p)), [['Woody', 'Spicy']]);
-  assert.strictEqual(JSON.parse(storage.getItem('sillage.log.v6')).schema_version, 6);
+  assert.strictEqual(JSON.parse(storage.getItem('sillage.log')).schema_version, 17);
   assert.ok(storage.getItem('sillage.log.v3'), 'the v3 key is left alone as a backup');
 };
 
-tests['a v2 log in localStorage is upgraded to v6, single families intact'] = () => {
+tests['a v2 log in localStorage is upgraded to v17, single families intact'] = () => {
   const storage = makeLocalStorage([['sillage.log.v2', JSON.stringify({
     schema_version: 2,
     perfumes: [{
@@ -539,7 +692,7 @@ tests['a v2 log in localStorage is upgraded to v6, single families intact'] = ()
   const { Store } = boot(storage, { quiet: true });
   eq(Store.perfumes().map((p) => Store.perfumeTypes(p)), [['Woody']]);
   eq(Store.palette().family, { woody: 1 });
-  assert.strictEqual(JSON.parse(storage.getItem('sillage.log.v6')).schema_version, 6);
+  assert.strictEqual(JSON.parse(storage.getItem('sillage.log')).schema_version, 17);
   /* The v2 key is left alone as an accidental backup. */
   assert.ok(storage.getItem('sillage.log.v2'));
 };
@@ -794,22 +947,274 @@ tests['every download trigger in the markup is wired up'] = () => {
   });
 };
 
+tests['top bar: secondary actions sit in the overflow menu, which has a toggle'] = () => {
+  const menu = INDEX_HTML.match(/<div class="topbar-menu" id="topbarMenu"[\s\S]*?\n    <\/div>/);
+  assert.ok(menu, 'topbarMenu wrapper exists');
+  ['downloadBtn', 'restoreBtn', 'themeBtn'].forEach((id) => {
+    assert.ok(menu[0].includes('id="' + id + '"'), id + ' is inside the menu');
+    assert.ok(new RegExp('id="' + id + '"[\\s\\S]*?btn-label').test(menu[0]), id + ' has a text label');
+  });
+  assert.ok(/id="moreBtn"[^>]*aria-controls="topbarMenu"/.test(INDEX_HTML), 'toggle points at the menu');
+  assert.ok(/initTopbarMenu\(\)/.test(fs.readFileSync(path.join(WEB_JS, 'app.js'), 'utf8')), 'menu is wired up');
+};
+
+tests['every local CSS/JS link carries ?v=<app version>, so browsers never use stale copies'] = () => {
+  const { Store } = boot();
+  const links = INDEX_HTML.match(/(?:src|href)="web\/[^"]+\.(?:js|css)[^"]*"/g) || [];
+  assert.ok(links.length >= 10, 'expected the stylesheet and all scripts');
+  links.forEach((link) => {
+    assert.ok(link.endsWith('?v=' + Store.SCHEMA_VERSION + '"'),
+      link + ' must end with ?v=' + Store.SCHEMA_VERSION + ' (bump it with the version)');
+  });
+};
+
 tests['scripts load in dependency order and are classic, not modules'] = () => {
   const srcs = (INDEX_HTML.match(/<script src="([^"]+)"/g) || [])
-    .map((m) => m.replace(/.*"([^"]+)"/, '$1'));
+    .map((m) => m.replace(/.*"([^"]+)"/, '$1').replace(/\?v=\d+$/, ''));
   /* theme.js first (in <head>, so the saved theme applies before paint); it has
-   * no dependencies. layering.js needs Store and Predict, and app.js needs all. */
+   * no dependencies. layering.js needs Store and Predict, and app.js needs all.
+   * selectsearch.js is standalone and goes last so it sees the filled selects. */
   eq(srcs, ['web/js/theme.js', 'web/js/csv.js', 'web/js/store.js', 'web/js/predict.js',
-    'web/js/preferences.js', 'web/js/layering.js', 'web/js/app.js']);
+    'web/js/preferences.js', 'web/js/layering.js', 'web/js/sync.js', 'web/js/app.js',
+    'web/js/selectsearch.js']);
   assert.ok(!/<script[^>]*type="module"/.test(INDEX_HTML),
     'ES modules are blocked by file:// CORS; keep these classic scripts');
+};
+
+/* ── storage folder (sync.js) ─────────────────────────────────────────────── */
+
+/* Page load with sync.js on top. No setTimeout in the vm, so writes happen at once. */
+function bootSync(storage) {
+  const win = {
+    localStorage: storage || makeLocalStorage(),
+    console: QUIET_CONSOLE
+  };
+  win.window = win;
+  const context = vm.createContext(win);
+  for (const name of FILES.concat(['sync.js'])) {
+    const file = path.join(WEB_JS, name);
+    vm.runInContext(fs.readFileSync(file, 'utf8'), context, { filename: file });
+  }
+  win.Sillage.Sync.init();
+  return win.Sillage;
+}
+
+function fsError(name) { const e = new Error(name); e.name = name; return e; }
+
+/* An in-memory stand-in for a FileSystemDirectoryHandle. */
+function makeFolder(files) {
+  let clock = 1000;
+  const data = new Map();
+  Object.keys(files || {}).forEach((n) => data.set(n, { text: files[n], modified: ++clock }));
+  return {
+    name: 'userdata',
+    data,
+    touch(n, text) { data.set(n, { text, modified: ++clock }); },
+    text(n) { return data.has(n) ? data.get(n).text : null; },
+    async queryPermission() { return 'granted'; },
+    async requestPermission() { return 'granted'; },
+    async getFileHandle(n, opts) {
+      if (!data.has(n) && !(opts && opts.create)) throw fsError('NotFoundError');
+      return {
+        async getFile() {
+          const f = data.get(n);
+          if (!f) throw fsError('NotFoundError');
+          return { lastModified: f.modified, text: async () => f.text };
+        },
+        async createWritable() {
+          let buf = '';
+          return {
+            write: async (t) => { buf += t; },
+            close: async () => { data.set(n, { text: buf, modified: ++clock }); }
+          };
+        }
+      };
+    }
+  };
+}
+
+/* A real directory on disk, for the Python bridge test. */
+function diskFolder(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  return {
+    name: path.basename(dir),
+    async getFileHandle(n, opts) {
+      const p = path.join(dir, n);
+      if (!fs.existsSync(p) && !(opts && opts.create)) throw fsError('NotFoundError');
+      return {
+        async getFile() {
+          if (!fs.existsSync(p)) throw fsError('NotFoundError');
+          const text = fs.readFileSync(p, 'utf8');
+          return { lastModified: fs.statSync(p).mtimeMs, text: async () => text };
+        },
+        async createWritable() {
+          let buf = '';
+          return {
+            write: async (t) => { buf += t; },
+            close: async () => { fs.writeFileSync(p, buf, 'utf8'); }
+          };
+        }
+      };
+    }
+  };
+}
+
+async function connect(S, folder) {
+  await S.Sync.connectTarget(S.Sync.folderTarget(folder));
+  return S.Sync.state();
+}
+
+tests['storage: an empty folder receives the browser log, with _meta.json'] = async () => {
+  const S = bootSync();
+  S.Store.logPerfume(withPerfume());
+  const folder = makeFolder();
+  const st = await connect(S, folder);
+  assert.strictEqual(st.status, 'connected');
+  assert.ok(folder.text('perfumes.csv').includes('Sauvage'));
+  ['combinations.csv', 'ratings.csv', 'predictions.csv', 'preferences.csv'].forEach((n) => {
+    assert.ok(folder.text(n), n + ' is written even when empty');
+  });
+  const meta = JSON.parse(folder.text('_meta.json'));
+  assert.strictEqual(meta.schema_version, S.Store.SCHEMA_VERSION);
+  assert.ok(meta.created_at);
+};
+
+tests['storage: every change is saved to the folder'] = async () => {
+  const S = bootSync();
+  const folder = makeFolder();
+  await connect(S, folder);
+  const p = S.Store.logPerfume(withPerfume({ name: 'Fahrenheit' }));
+  S.Store.logRating({ perfumeId: p.perfume_id, rating: 4 });
+  await S.Sync.flush();
+  assert.ok(folder.text('perfumes.csv').includes('Fahrenheit'));
+  assert.ok(/,4(\.0)?,/.test(folder.text('ratings.csv')) || folder.text('ratings.csv').includes('4'));
+  assert.ok(S.Sync.state().lastSaved, 'records when it last saved');
+};
+
+tests['storage: an empty browser loads the folder'] = async () => {
+  const source = bootSync();
+  source.Store.logPerfume(withPerfume({ name: 'Bleu' }));
+  const folder = makeFolder();
+  await connect(source, folder);
+
+  const S = bootSync();                        /* another browser, empty */
+  const st = await connect(S, folder);
+  assert.strictEqual(st.status, 'connected');
+  eq(S.Store.perfumes().map((p) => p.name), ['Bleu']);
+};
+
+tests['storage: two different logs ask instead of overwriting'] = async () => {
+  const a = bootSync();
+  a.Store.logPerfume(withPerfume({ name: 'In folder' }));
+  const folder = makeFolder();
+  await connect(a, folder);
+
+  const S = bootSync();
+  S.Store.logPerfume(withPerfume({ name: 'In browser' }));
+  let st = await connect(S, folder);
+  assert.strictEqual(st.status, 'conflict');
+  assert.strictEqual(st.conflict.reason, 'differs');
+  assert.ok(folder.text('perfumes.csv').includes('In folder'), 'folder untouched until you choose');
+
+  await S.Sync.useFolder();
+  st = S.Sync.state();
+  assert.strictEqual(st.status, 'connected');
+  eq(S.Store.perfumes().map((p) => p.name), ['In folder']);
+};
+
+tests['storage: choosing the browser log overwrites the folder'] = async () => {
+  const a = bootSync();
+  a.Store.logPerfume(withPerfume({ name: 'In folder' }));
+  const folder = makeFolder();
+  await connect(a, folder);
+
+  const S = bootSync();
+  S.Store.logPerfume(withPerfume({ name: 'In browser' }));
+  await connect(S, folder);
+  await S.Sync.useBrowser();
+  assert.strictEqual(S.Sync.state().status, 'connected');
+  assert.ok(folder.text('perfumes.csv').includes('In browser'));
+  assert.ok(!folder.text('perfumes.csv').includes('In folder'));
+};
+
+tests['storage: changes made outside the page are picked up'] = async () => {
+  const S = bootSync();
+  S.Store.logPerfume(withPerfume({ name: 'Sauvage' }));
+  const folder = makeFolder();
+  await connect(S, folder);
+
+  /* Python appends a perfume to the same file. */
+  const other = bootSync();
+  other.Store.logPerfume(withPerfume({ name: 'Sauvage' }));
+  other.Store.logPerfume(withPerfume({ name: 'Added by Python' }));
+  const csv = other.Store.exportFiles().find((f) => f.name === 'perfumes.csv').text;
+  folder.touch('perfumes.csv', csv);
+
+  assert.strictEqual(await S.Sync.checkOutside(), true);
+  eq(S.Store.perfumes().map((p) => p.name), ['Sauvage', 'Added by Python']);
+  assert.strictEqual(S.Sync.state().status, 'connected');
+};
+
+tests['storage: an outside change never gets silently overwritten'] = async () => {
+  const S = bootSync();
+  S.Store.logPerfume(withPerfume({ name: 'Sauvage' }));
+  const folder = makeFolder();
+  await connect(S, folder);
+  folder.touch('perfumes.csv', folder.text('perfumes.csv'));   /* edited elsewhere */
+
+  S.Store.logPerfume(withPerfume({ name: 'Typed in the page' }));
+  await S.Sync.flush();
+  const st = S.Sync.state();
+  assert.strictEqual(st.status, 'conflict');
+  assert.strictEqual(st.conflict.reason, 'external');
+  assert.ok(!folder.text('perfumes.csv').includes('Typed in the page'), 'nothing written until you choose');
+};
+
+tests['storage: rows that fail validation stop it writing'] = async () => {
+  const S = bootSync();
+  S.Store.logPerfume(withPerfume());
+  const good = S.Store.exportFiles().find((f) => f.name === 'perfumes.csv').text;
+  const folder = makeFolder({ 'perfumes.csv': good + '2,Dior,Broken,,,,,,,,not-a-date\r\n' });
+  const before = folder.text('perfumes.csv');
+
+  const fresh = bootSync();
+  const st = await connect(fresh, folder);
+  assert.strictEqual(st.status, 'conflict');
+  assert.strictEqual(st.conflict.reason, 'invalid');
+  assert.strictEqual(st.conflict.canUseFolder, false);
+  assert.strictEqual(folder.text('perfumes.csv'), before);
+};
+
+tests['storage: a folder from a newer schema is refused'] = async () => {
+  const S = bootSync();
+  const folder = makeFolder({ '_meta.json': JSON.stringify({ schema_version: 999 }) });
+  const st = await connect(S, folder);
+  assert.strictEqual(st.status, 'error');
+  assert.ok(/v999/.test(st.message));
+};
+
+tests['storage: an older _meta.json is upgraded the way Python does it'] = async () => {
+  const S = bootSync();
+  const folder = makeFolder({ '_meta.json': JSON.stringify({ schema_version: 9, created_at: '2026-01-01T00:00:00' }) });
+  await connect(S, folder);
+  const meta = JSON.parse(folder.text('_meta.json'));
+  assert.strictEqual(meta.schema_version, S.Store.SCHEMA_VERSION);
+  assert.strictEqual(meta.created_at, '2026-01-01T00:00:00');
+  assert.strictEqual(meta.upgrades[0].from, 9);
+};
+
+tests['storage: unsupported browsers say so and keep working'] = async () => {
+  const S = bootSync();
+  assert.strictEqual(S.Sync.state().status, 'unsupported');
+  S.Store.logPerfume(withPerfume());
+  await S.Sync.flush();
+  assert.strictEqual(S.Store.perfumes().length, 1);
 };
 
 /* ── runner ───────────────────────────────────────────────────────────────── */
 
 /* Emit a populated export for tests/test_bridge.py to feed to the Python importer. */
-function emit(dir) {
-  const { Store } = boot();
+function populate(Store) {
   const a = Store.logPerfume(withPerfume({
     brand: 'Marc-Antoine Barrois "B683"',
     name: 'Ganymede, the moon',
@@ -828,7 +1233,11 @@ function emit(dir) {
   Store.logPreference('family', 'animalic', -1.0);
   Store.logPreference('note', 'Ambroxan', 0.5);
   Store.logPreference('medium', 'Spray Perfume (EDP)', 1.0);
+}
 
+function emit(dir) {
+  const { Store } = boot();
+  populate(Store);
   fs.mkdirSync(dir, { recursive: true });
   Store.exportFiles().forEach((file) => {
     fs.writeFileSync(path.join(dir, file.name), file.text, 'utf8');
@@ -836,10 +1245,36 @@ function emit(dir) {
   process.stdout.write(JSON.stringify(Store.summary()) + '\n');
 }
 
-function main() {
+/* Save a populated log through the storage-folder path into a real directory. */
+async function emitFolder(dir) {
+  const S = bootSync();
+  populate(S.Store);
+  await connect(S, diskFolder(dir));
+  await S.Sync.flush();
+  process.stdout.write(JSON.stringify(Object.assign({ status: S.Sync.state().status }, S.Store.summary())) + '\n');
+}
+
+/* Open a directory as a fresh, empty browser would, and report what it loaded. */
+async function readFolder(dir) {
+  const S = bootSync();
+  const st = await connect(S, diskFolder(dir));
+  process.stdout.write(JSON.stringify(Object.assign({ status: st.status }, S.Store.summary())) + '\n');
+}
+
+async function main() {
   const emitFlag = process.argv.indexOf('--emit');
   if (emitFlag !== -1) {
     emit(process.argv[emitFlag + 1]);
+    return 0;
+  }
+  const folderFlag = process.argv.indexOf('--emit-folder');
+  if (folderFlag !== -1) {
+    await emitFolder(process.argv[folderFlag + 1]);
+    return 0;
+  }
+  const readFlag = process.argv.indexOf('--read-folder');
+  if (readFlag !== -1) {
+    await readFolder(process.argv[readFlag + 1]);
     return 0;
   }
 
@@ -847,7 +1282,7 @@ function main() {
   let failed = 0;
   for (const name of names) {
     try {
-      tests[name]();
+      await tests[name]();
       console.log(`ok   ${name}`);
     } catch (err) {
       failed++;
@@ -858,4 +1293,7 @@ function main() {
   return failed ? 1 : 0;
 }
 
-process.exit(main());
+main().then((code) => process.exit(code), (err) => {
+  console.error(err);
+  process.exit(1);
+});

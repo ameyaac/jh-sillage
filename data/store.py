@@ -12,6 +12,10 @@ Location, in order of precedence:
     <repo>/userdata/
 
 The data directory is user data and stays out of git.
+
+The web page can use the same directory as its storage folder (web/js/sync.js). It
+rewrites each CSV whole rather than appending, swapping each file in atomically, and
+checks modification times before every save so it never overwrites rows written here.
 """
 
 from __future__ import annotations
@@ -27,12 +31,18 @@ from .schema import (
     PREDICTION_FIELDS,
     PREFERENCE_FIELDS,
     RATING_FIELDS,
+    RETIRED_FIELDS,
+    RETIRED_VALUE_FIELDS,
+    RETIRED_VALUES_FILE,
     SCHEMA_VERSION,
     SUBJECT_COMBINATION,
     SUBJECT_PERFUME,
     UPGRADABLE_FROM,
     Combination,
     Perfume,
+    needs_id_upgrade,
+    next_code,
+    upgrade_perfume_ids,
     Prediction,
     PreferenceDeclaration,
     RatingEvent,
@@ -71,6 +81,7 @@ class RatingLog:
         self.dir = resolve_data_dir(data_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self._check_meta()
+        self._upgrade_files()
 
     # ── paths & meta ──────────────────────────────────────────────────────────
 
@@ -131,6 +142,87 @@ class RatingLog:
             f"and can upgrade from {sorted(UPGRADABLE_FROM)}. Migrate it before use."
         )
 
+    def _upgrade_files(self) -> None:
+        """Bring files from before v16 to the current layout, in place.
+
+        perfumes.csv: drop retired columns and turn numeric ids into codes (BEL-01);
+        combinations.csv, ratings.csv and predictions.csv: point at those codes.
+        Runs before the first write — appending new-layout rows to an old-layout
+        file would misalign columns. Every file is written to a temp file first and
+        only then swapped in. Filled-in retired values are kept aside first.
+        """
+        path = self.perfumes_path
+        if not path.exists():
+            return
+        with path.open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            header = reader.fieldnames or []
+            perfume_rows = [row for row in reader if any(v for v in row.values())]
+        if header == PERFUME_FIELDS and not needs_id_upgrade(perfume_rows):
+            return
+
+        tables = {
+            "perfumes": perfume_rows,
+            "combinations": self._read_rows(self.combinations_path),
+            "ratings": self._read_rows(self.ratings_path),
+            "predictions": self._read_rows(self.predictions_path),
+        }
+        upgraded, mapping, retired = upgrade_perfume_ids(tables)
+        self.keep_retired_values(retired)
+        if mapping and self.retired_values_path.exists():
+            kept = self._read_rows(self.retired_values_path)
+            for row in kept:
+                row["perfume_id"] = mapping.get(row.get("perfume_id", ""), row.get("perfume_id", ""))
+            self._write_table(self.retired_values_path, RETIRED_VALUE_FIELDS, kept, swap=False)
+
+        plan = [(self.perfumes_path, PERFUME_FIELDS, upgraded["perfumes"])]
+        if mapping:
+            combos = [
+                Combination.from_row(r).validated().to_row() | {"combination_id": r["combination_id"]}
+                for r in upgraded["combinations"]
+            ]
+            plan += [
+                (self.combinations_path, COMBINATION_FIELDS, combos),
+                (self.ratings_path, RATING_FIELDS, upgraded["ratings"]),
+                (self.predictions_path, PREDICTION_FIELDS, upgraded["predictions"]),
+            ]
+        temps = [self._write_table(p, f, rows, swap=False, suffix=".upgrade.tmp") for p, f, rows in plan
+                 if p.exists() or rows]
+        for tmp, final in temps:
+            tmp.replace(final)
+
+    def _write_table(self, path: Path, fields: list[str], rows, swap: bool = True, suffix: str = ".tmp"):
+        tmp = path.with_suffix(path.suffix + suffix)
+        with tmp.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        if swap:
+            tmp.replace(path)
+            return path
+        if suffix == ".tmp":
+            tmp.replace(path)
+            return path
+        return tmp, path
+
+    @property
+    def retired_values_path(self) -> Path:
+        return self.dir / RETIRED_VALUES_FILE
+
+    def keep_retired_values(self, items) -> int:
+        """Append (perfume_id, column, value) triples to the retired-values file."""
+        stamp = now_stamp()
+        count = 0
+        for perfume_id, column, value in items:
+            self.retired_values_path.parent.mkdir(parents=True, exist_ok=True)
+            self._append_row(
+                self.retired_values_path,
+                RETIRED_VALUE_FIELDS,
+                {"perfume_id": str(perfume_id), "field": column, "value": value, "saved_at": stamp},
+            )
+            count += 1
+        return count
+
     def _write_meta(self, meta: dict) -> None:
         tmp = self.meta_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
@@ -175,15 +267,15 @@ class RatingLog:
         """Append a composition and return it with its assigned id and timestamp."""
         record = perfume.validated()
         rows = self._read_rows(self.perfumes_path)
-        record.perfume_id = self._next_id(rows, "perfume_id")
+        record.perfume_id = next_code(record.brand, [r.get("perfume_id", "") for r in rows])
         record.logged_at = record.logged_at or now_stamp()
         self._append_row(self.perfumes_path, PERFUME_FIELDS, record.to_row())
         return record
 
     def log_combination(
         self,
-        perfume_id_a: int,
-        perfume_id_b: int,
+        perfume_id_a: str,
+        perfume_id_b: str,
         applied_first: str = "",
         comment: str = "",
     ) -> Combination:
@@ -220,7 +312,7 @@ class RatingLog:
 
     def log_rating(
         self,
-        perfume_id: int | None = None,
+        perfume_id: str | None = None,
         rating: float | None = None,
         *,
         combination_id: int | None = None,
@@ -241,8 +333,8 @@ class RatingLog:
             raise ValidationError("rating is required")
 
         if perfume_id is not None:
-            subject_type, subject_id = SUBJECT_PERFUME, perfume_id
-            if perfume_id not in self.perfumes_by_id():
+            subject_type, subject_id = SUBJECT_PERFUME, str(perfume_id).strip().upper()
+            if subject_id not in self.perfumes_by_id():
                 raise ValidationError(f"no perfume with id {perfume_id}")
         else:
             subject_type, subject_id = SUBJECT_COMBINATION, combination_id

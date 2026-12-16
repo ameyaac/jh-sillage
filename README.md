@@ -11,8 +11,8 @@ inference in JS so the page stays standalone and offline. When the two disagree,
 is right. Nothing about scent semantics is ever authored in JS, and
 `tests/test_bridge.py` enforces that the two sides stay compatible.
 
-**Jump to:** [Setup](#setup) · [Your data](#your-data) ·
-[Backup and restore](#backup-and-restore) ·
+**Jump to:** [Setup](#setup) · [Your data](#your-data) · [Storage folder](#the-storage-folder) ·
+[Backup and restore](#backup-and-restore) · [Using the log](#using-the-log) ·
 [Working on the web app](#working-on-the-web-app) ·
 [Deploying](#deploying-to-github-pages) ·
 [How a perfume becomes numbers](#how-a-perfume-becomes-numbers) · [FAQ](#faq) ·
@@ -24,16 +24,18 @@ is right. Nothing about scent semantics is ever authored in JS, and
 
 | Layer | State |
 |---|---|
-| `data/` — five-table log, schema, migration, backup/restore | **built**, 52 tests |
-| `web/` — browser store, CSV, placeholder scorer, UI | **built**, 47 tests |
-| Python ↔ browser bridge | **built**, 4 tests |
+| `data/` — five-table log, schema, migration, backup/restore | **built**, 57 tests |
+| `web/` — browser store, CSV, placeholder scorer, UI | **built**, 73 tests |
+| Python ↔ browser bridge | **built**, 5 tests |
+| Storage folder — page saves straight into `userdata/` | **built** (Chrome/Edge) |
 | Preferences page — declared base palette | **built** |
+| Layering page — log and rate two perfumes worn together | **built** |
+| Log page — edit, delete with undo, search, pagination, brand autocomplete | **built** |
 | `lexicon/` — note → family/axis data | not started |
 | `features/` — normalise, resolve unseen notes, featurise | not started |
 | `model/` — prior, ridge, kNN, artifact registry | `predictor.py` is the legacy heuristic |
 | `eval/` — grouped LOO + mandatory baselines | not started |
 | `export/` — emit lexicon + model bundle for the page | not started |
-| `ui/` — customtkinter desktop app | **not in the repo** — source is in `sillage_app.zip`, unported |
 
 **The scorer is still a placeholder.** It fits no parameters, so it cannot be
 cross-validated, and the page says so where the number appears. What is real now is the
@@ -55,13 +57,13 @@ Python 3.12, Ubuntu 24.04. The data layer needs no third-party packages at all.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt        # numpy/scipy/sklearn (+ customtkinter, unused)
+pip install -r requirements.txt        # numpy/scipy/sklearn, for the model layer
 ```
 
-Nothing above is needed to use the data layer, which is pure standard library. The
-desktop app is not in the repo — `ui/` is an empty package and the customtkinter source
-sits unported in `sillage_app.zip`, so `python3-tk` and `customtkinter` are not required
-today.
+Nothing above is needed to use the data layer, which is pure standard library. (The old
+customtkinter desktop app — `main.py`, `ui/` and `data/csv_store.py` —
+was removed in v13; it only worked with the pre-v1 single-CSV log. It is in git history if
+you ever want it back.)
 
 The web app needs no build step — open `index.html` in a browser, straight off the
 filesystem if you like. Tests:
@@ -76,10 +78,11 @@ node tests/test_web.js                 # browser modules only
 
 ## Your data
 
-Two independent stores, linked by CSV:
-
-- **The browser** keeps its log in `localStorage`. It is per-browser and per-device.
-- **Python** keeps its log in a directory that is **not** tracked by git:
+- **Python** keeps its log in a directory that is **not** tracked by git (below).
+- **The browser** keeps a working copy in `localStorage` (per-browser, per-device) and,
+  once you connect a **storage folder**, saves every change into that folder as well.
+  Connect it to `userdata/` and the page and Python share one set of files — see
+  [The storage folder](#the-storage-folder).
 
 ```
 userdata/                  # or wherever $SILLAGE_DATA_DIR points
@@ -89,16 +92,66 @@ userdata/                  # or wherever $SILLAGE_DATA_DIR points
   predictions.csv
   preferences.csv
   _meta.json               # schema version
+  legacy/                  # the pre-v1 single-CSV log and taste profile, kept for
+    sillage_log.csv        #   `python -m data.migrate` — not read by the app
+    taste_profile.json
 ```
+
+**All of your data lives in this one folder.** Nothing else in the repo holds data, and
+the whole folder is gitignored.
 
 `SILLAGE_DATA_DIR` overrides the location; if you point it inside the repo, add that
 path to `.gitignore` yourself, since gitignore cannot expand environment variables.
 
+### The storage folder
+
+**Recommended.** On the *Backup & Restore* page, under **Storage folder**, press
+**Choose folder…** and pick the `userdata` folder inside this repo (create it if it
+isn't there). From then on the page writes the five CSVs and `_meta.json` into it
+automatically, a moment after every change. A folder icon in the top bar shows the state:
+green dot saving, amber dot needs you.
+
+- **It is the same directory Python uses.** `RatingLog()` reads and appends to those
+  files directly — no export or import step in either direction. The page picks up
+  anything Python wrote when you switch back to its tab.
+- **It survives clearing site data.** `localStorage` is still the working copy, but the
+  folder is the durable one. Opening the page fresh (another browser profile, after a
+  wipe) and connecting the folder loads your log from it.
+- **Nothing is overwritten without asking.** If the folder and the browser hold different
+  logs, or the files changed outside the page while you had unsaved changes, the page
+  shows both counts and asks which to keep. If any row in the folder fails validation it
+  stops writing and lists the bad rows, so a hand-edit mistake can't be silently erased.
+- **Versions are checked like Python checks them.** A folder written by a newer schema is
+  refused; an older `_meta.json` is upgraded in place with the same `upgrades` trail
+  `RatingLog` writes.
+- **Each file is replaced atomically** — the browser writes to a temporary file and swaps
+  it in — so a crash mid-save leaves the previous version whole.
+
+Limits:
+
+- **Chrome or Edge only** (the File System Access API). In Firefox or Safari the panel says
+  so and the download/upload backup below is the way to keep a copy.
+- **The browser may ask again.** Chrome remembers the folder, but on a later visit it can
+  require one click — **Reconnect** in the panel, or the amber folder icon in the top bar —
+  before the page may write. Changes made meanwhile are kept in the browser and compared
+  when you reconnect.
+- **Your own computer only.** It is a local folder; it does not sync between devices, and
+  the GitHub Pages copy of the page has its own separate connection to whatever folder you
+  pick there.
+
+**Moving to a database later.** `web/js/sync.js` talks to the folder through one small
+"target" object with four methods — `permission`, `read`, `stamps`, `write` — over the
+same five tables. A database (SQLite behind a local server, or a hosted one) is another
+target with those four methods; the auto-save, reconcile and conflict logic stays as it
+is. And because the folder holds plain five-table CSVs, the move itself is a one-time
+import of the files you already have.
+
 ### Backup and restore
 
-**This is the only irreplaceable thing in the project.** Browser storage is not a
-backup — clearing site data, switching device, or opening the page in a private window
-loses the log.
+**This is the only irreplaceable thing in the project.** Browser storage on its own is
+not a backup — clearing site data, switching device, or opening the page in a private
+window loses the log. The storage folder fixes that for one computer; downloading a copy
+now and then still protects you against deleting the folder itself.
 
 In the page, the **Backup & Restore** card does both directions:
 
@@ -132,6 +185,87 @@ log without `--replace` is refused rather than merged.
 So the round trip works: log on the page → download → `import` into Python to train →
 `export` → upload back into the page.
 
+### Using the log
+
+The **Fragrance Log** table on the main page is where you rate, fix and tidy entries.
+
+- **Search** — the box above the table filters by ID (`BEL-01`), brand, scent name,
+  scent family, any note, or medium. Several words must *all* match, so `dior woody` finds Dior
+  perfumes tagged Woody. Case and accents are ignored.
+- **Pages** — the log shows 20 entries at a time (10 / 50 / 100 from the *Show* menu),
+  newest first. The page controls appear only once there is more than one page; searching
+  or changing the page size goes back to page 1.
+- **Edit** (pencil) — loads the entry back into the form above. The form is outlined, its
+  title becomes *Edit Perfume #N*, and the buttons become **Save Changes** / **Cancel
+  Edit**. Saving keeps the perfume's id and original *Logged* date, so its ratings and any
+  layering pairs that use it stay attached. A fresh prediction is recorded for the new
+  notes; the old one stays in `predictions.csv` as history.
+- **Delete** (bin) — removes the entry, its ratings and predictions, and any layering pairs
+  that use it (you are asked first if there are pairs). The toast offers **Undo** for a few
+  seconds.
+
+Editing is a browser feature only; the Python `RatingLog` has no `update_perfume`. An
+edited row exports and imports like any other — it is simply the current version of that
+perfume, with no record of what it said before. If an edit changes what a perfume *is*
+(a different scent, not a typo), log it as a new entry instead, so old ratings don't end
+up attached to a composition you never rated.
+
+**Brand autocomplete.** The *Brand* field completes inline from brands already in your
+log — no popup list. Type `Ch` and it fills in `Chanel` with `anel` selected: keep
+typing to override it, **Tab**, **→** or **Enter** to accept, **Backspace** or **Esc**
+to drop it. When several brands match, the one you have logged most wins. Nothing is
+suggested until you have logged at least one brand. If you type a brand that is
+already known in a different case — `dior` when the log has `Dior` — it is saved with
+the existing spelling, so one house doesn't get split across two names in search and
+grouping.
+
+**Fonts.** *Appearance → Fonts* has five pairings: Classic, Clean, Bookish, System and
+**Mono** (JetBrains Mono, falling back to Cascadia Code / Consolas when offline). File
+names and report output on the page are always set in the mono font.
+
+**Small screens.** At 900px and narrower, *Download backup*, *Restore from CSVs* and
+*Appearance* move from the top bar into a **⋯** menu, leaving the storage folder icon,
+the light/dark toggle and the menu button. Below 760px the page tabs get their own row,
+and on phones they show icon over label.
+
+**Long dropdowns get a search box.** Any dropdown with more than 10 options — in practice
+the Perfume A / B pickers on the Layering page once you have logged 10 or more perfumes —
+shows a filter box above it. Typing narrows the list and selects the first match.
+
+### Changes in v13–v16 you might notice
+
+- **A perfume's id is a code**, like `BEL-01`, instead of a bare number. It is the first
+  three letters of the brand plus a two-character counter per prefix that goes
+  `01`…`09`, `0A`…`0Z`, `10`…`ZZ` (about 1,300 per brand), so ids sort correctly as
+  text. Brands sharing a prefix share the counter, so an id is never duplicated. It is
+  given once and never changes — not even if you edit the brand. It is the log's *ID*
+  column, shows in the layering pickers and the edit form's title, and is searchable.
+  Pairs (`perfume_id_a`/`_b`) and the perfume rows of `ratings.csv`/`predictions.csv`
+  point at it; combination ids are still plain numbers. Older logs and backups with
+  numeric ids are converted automatically when opened or imported — every reference is
+  remapped, a v15 `perfume_code` is reused as the new id, and the rest get codes in
+  old-id order. Pair members are stored in id order (`CHA-01` before `DIO-01`), with
+  `applied_first` following the perfume, so which one went on first is never lost.
+
+- **`perfume_strength` and the perfume `comment` are gone.** Nothing in the app used
+  either, so `perfumes.csv` is now
+  `perfume_id, brand, name, perfume_type, perfume_medium, top_notes, middle_notes, base_notes, logged_at`.
+  (Layering pairs keep their own comment.) Old files and backups still import. Python
+  rewrites an old `perfumes.csv` without those columns the first time it opens the
+  folder, and if any of them were filled in, the values are saved first to
+  `userdata/legacy/retired-perfume-fields.csv` (`perfume_id, field, value, saved_at`) —
+  never silently dropped. Importing such a file in the page tells you how many values
+  it couldn't keep, so use Python for that import if they matter.
+- **The browser log has one fixed name.** Up to v12 the page saved under a new
+  `localStorage` key each version (`sillage.log.v12`, …). A tab still running an older
+  page kept saving to its own key, which the newer page never read — so saves could seem
+  to vanish. From v13 there is one key, `sillage.log`; on first load the page takes the
+  older copy with the *most recent* change. Every older copy is listed under **Backup →
+  Older copies in this browser** with its counts and last-change time, and can be
+  downloaded as CSVs and restored.
+- **Two tabs no longer overwrite each other.** If another tab saves, this one reloads that
+  version (and says so) instead of writing its stale copy over it.
+
 ### Why five tables
 
 One table with `predicted_rating` and `actual_rating` side by side is what let the old
@@ -140,9 +274,11 @@ back in as ground truth whenever a perfume was unrated. The split makes that imp
 rather than merely discouraged: **`training_set()` reads perfumes and ratings, and has
 no code path to `predictions.csv`.**
 
-- **`perfumes.csv`** — immutable compositions. Notes are stored exactly as typed;
+- **`perfumes.csv`** — compositions. Notes are stored exactly as typed;
   normalisation and family resolution belong to the feature layer, so the log stays
-  lossless and the resolution cascade stays testable.
+  lossless and the resolution cascade stays testable. Unlike every other table, a
+  perfume row can be **edited in place** from the page (to fix a typo or a missing
+  note) — see [Using the log](#using-the-log).
 - **`combinations.csv`** — two perfumes worn together, stored *by reference* to their
   members rather than as a flattened note list. The blend is derived, so a lexicon
   improvement propagates to every pair instead of leaving stale copies on disk.
@@ -228,8 +364,9 @@ directly.
 Records are validated before they touch disk: ratings must be 1–5 in half-star steps,
 a perfume needs at least one note, notes may not contain `;` (the in-cell separator),
 a combination needs two *different* known perfumes, and a rating for an unknown id is
-refused. Ids are `max + 1`, never `len + 1` — the legacy store reissued ids after a
-deletion and silently attached new ratings to the wrong perfume.
+refused. Perfume ids are the brand prefix plus `max + 1` for that prefix (`BEL-0B` after
+`BEL-0A`), other ids are `max + 1` — never `len + 1`: the legacy store reissued ids after
+a deletion and silently attached new ratings to the wrong perfume.
 
 `groups()` exists because grouped cross-validation is not optional here: *Bleu EDT* and
 *Bleu EDP* share a composition, and letting them land on opposite sides of a split
@@ -289,8 +426,10 @@ python -m data.migrate                 # dry run — prints what it would write
 python -m data.migrate --apply
 ```
 
-`scent_family → perfume_type`, `scent_medium → perfume_medium`, and both
-`scent_strength` and the free-text `notes` column are preserved rather than dropped.
+`scent_family → perfume_type`, `scent_medium → perfume_medium`. The free-text `notes`
+and `scent_strength` have no column any more (see below); filled-in values are saved to
+`userdata/legacy/retired-perfume-fields.csv` rather than dropped. The legacy files are
+looked for in `userdata/legacy/` first.
 `predicted_rating` goes to `predictions.csv` tagged `legacy-heuristic`;
 `actual_rating` is the only thing that becomes a training target. Rows that cannot be
 migrated are listed in the report, never dropped silently. Migration refuses to run
@@ -304,8 +443,10 @@ No build step: open `index.html`, edit a file, reload. Worth knowing before you 
 
 ### Module contract
 
-Loaded as **classic scripts in dependency order** — `csv.js` → `store.js` →
-`predict.js` → `preferences.js` → `app.js` — each attaching to `window.Sillage`. Not ES
+Loaded as **classic scripts in dependency order** — `theme.js` (in `<head>`, so the
+saved theme applies before first paint) → `csv.js` → `store.js` → `predict.js` →
+`preferences.js` → `layering.js` → `sync.js` → `app.js` → `selectsearch.js` — each attaching to
+`window.Sillage`. Not ES
 modules, because `file://` CORS blocks module imports and the page is meant to work opened
 straight off disk.
 
@@ -314,15 +455,19 @@ straight off disk.
 | `csv.js` | RFC 4180 read/write | anything domain-specific |
 | `store.js` | the five tables, validation, export/import | scoring rules, DOM |
 | `predict.js` | the scorer — the seam where the exported model lands | persistence, DOM |
+| `theme.js` | light/dark mode, colour presets, Appearance dialog | anything domain-specific |
 | `preferences.js` | the declared-palette page | scoring rules |
-| `app.js` | DOM wiring, view tabs, log table, backup/restore | schema knowledge, scoring rules |
+| `layering.js` | the layering page: pick, preview, log and rate pairs | scoring rules |
+| `sync.js` | the storage folder: auto-save, reconcile, conflicts; the target contract a database would implement | DOM, schema knowledge |
+| `app.js` | DOM wiring, view tabs, log table (edit, delete, search, pages), storage panel, backup/restore | schema knowledge, scoring rules |
+| `selectsearch.js` | filter box for any `<select>` with more than 10 options | anything domain-specific |
 
 `app.js` deliberately knows no field names and no scoring rules, so swapping in the
 Python-exported model touches `predict.js` only.
 
-### Two view tabs, one document
+### View tabs, one document
 
-Log and Preferences are sections with `data-view`, toggled by `showView()` in `app.js` —
+Log, Preferences, Layering and Backup are sections with `data-view`, toggled by `showView()` in `app.js` —
 not separate HTML files. `localStorage` is not reliably shared between two documents on a
 `file://` origin, and one document means one storage context.
 
@@ -362,7 +507,17 @@ declarations at once and skips no-ops, `Store.isEmpty()` reports whether *any* t
 anything (which is what gates the backup button — a palette with no perfumes is still
 worth downloading), `Store.prepareImport(files)` / `Store.applyImport(report)` split
 validation from committing, and `Store.exportFiles()` returns
-`[{table, name, text, rows}]`.
+`[{table, name, text, rows}]`. `Store.brands()` lists the distinct brands in the log,
+most-used first, which the brand autocomplete completes from. `Store.onSave(fn)` runs
+after every save (this is how `sync.js` notices changes), and
+`Store.matchesImport(report)` says whether a prepared import holds exactly the current
+log, compared as exported CSV text.
+
+Editing and deleting are browser-only too: `Store.updatePerfume(id, fields)` rewrites a
+perfume in place, keeping its id and `logged_at`; `Store.deletePerfume(id)` and
+`Store.deleteCombination(id)` cascade to the ratings, predictions and pairs that
+reference them; and `Store.snapshot()` / `Store.restoreSnapshot(snap)` are what the
+Undo button uses.
 
 ---
 
@@ -394,8 +549,9 @@ browser is just where a copy happens to live.
 GitHub Pages sites are public, and on a free account the repo must be public too. Two
 consequences:
 
-- **`userdata/` must stay out of git.** It already is, and `.gitignore` also covers
-  `sillage_log.csv`, `taste_profile.json` and `smell-profile.json`. Verify with
+- **`userdata/` must stay out of git.** It already is (legacy files included), and
+  `.gitignore` also covers any stray `*.csv`, `taste_profile.json` and
+  `smell-profile.json` elsewhere in the repo. Verify with
   `git status --ignored` before the first push — a rating log pushed once is public
   history even after deletion.
 - **The whole branch is served**, so `data/schema.py`, `tests/` and everything else
@@ -436,9 +592,21 @@ appears on that same page.
 
 ### Caching
 
-Pages sets a short cache lifetime, but a hard-reload (Ctrl/Cmd+Shift+R) is the reliable
-way to see a fresh `web/js/*.js` after a push. If you deploy often, append a version
-query to the script tags (`web/js/app.js?v=2`).
+Every CSS and JS link in `index.html` ends in `?v=<app version>` (`web/js/app.js?v=17`).
+When the version goes up, every browser sees a new address and fetches the new file
+instead of a cached copy — this matters most in VS Code's built-in browser, which holds
+on to old stylesheets across reloads. `tests/test_web.js` fails if any link's `?v=`
+doesn't match `Store.SCHEMA_VERSION`, so bump both together. If a page still looks
+stale, close and reopen that tab.
+
+### Why the page can differ between browsers
+
+- **Each browser has its own copy of your log.** `localStorage` is per browser (and per
+  profile), so Edge, Chrome and VS Code's browser each hold their own data and their own
+  *Older copies*. Use one browser for logging, or connect the storage folder.
+- **The storage folder needs Chrome or Edge.** Firefox, Safari and embedded browsers such
+  as VS Code's lack the File System Access API; there the panel says so.
+- **Stale files** — see Caching above.
 
 ---
 
@@ -606,9 +774,19 @@ resinous, amber, gourmand, musk, animalic, aquatic.
 ### Using it
 
 **Where does my data actually live?**
-Two independent stores linked by CSV: the browser keeps its log in `localStorage`
-(per-browser, per-device), and Python keeps its log in `userdata/`. Neither syncs
-automatically — the CSVs are the transport.
+In `userdata/`, once you connect it as the page's storage folder: the page saves every
+change there and Python reads and writes the same files. The browser also keeps a working
+copy in `localStorage`. Without a storage folder the browser copy is the only one, and the
+download/upload CSVs are how it moves.
+
+**The top-bar folder icon has an amber dot.**
+The page needs you: either the browser wants permission again (click the icon to
+reconnect), or the folder and the browser disagree and you need to pick which log to keep
+(it takes you to the panel that explains).
+
+**Can I use the storage folder with Firefox or Safari?**
+No — they don't offer the File System Access API. Use Chrome or Edge for the page, or rely
+on the download/upload backup.
 
 **I opened the page on my phone and it's empty.**
 Expected. `localStorage` is per-browser *and* per-origin. Download the CSVs on the first
@@ -629,6 +807,14 @@ Deleting means editing `ratings.csv` by hand.
 Yes, that's part of why they're CSV. Re-import through `--dry-run` first: every row is
 validated and anything malformed is reported rather than absorbed. Don't put a `;` in a
 note name — it separates notes inside a cell.
+
+**I made a typo in a perfume. Do I have to delete it?**
+No — press the pencil on its row in the log, fix it, and **Save Changes**. Its ratings
+and layering pairs stay attached. See [Using the log](#using-the-log).
+
+**My log is long. How do I find one entry?**
+Type in the search box above the table — brand, name, family or any note. Results are
+paged 20 at a time by default.
 
 **I logged the same perfume twice. Is that a problem?**
 Not for storage, and it's handled for evaluation: `groups()` maps both rows to one
@@ -667,8 +853,9 @@ Set it back to **–**, or use *Clear everything*. Both write retractions rather
 deleting rows, so the palette empties while the history stays in `preferences.csv`.
 
 **How do I record two perfumes worn together?**
-`log_combination(a_id, b_id, applied_first="b")` then rate the combination. The page has
-no UI for this yet — storage and backup support it, the front end doesn't.
+On the page, open the **Layering** tab, pick the two perfumes and save the pair, then rate
+it in the pair log below. In Python: `log_combination(a_id, b_id, applied_first="b")`,
+then rate the combination.
 
 **Should I trust the score the page shows?**
 Not yet, and it says so where the number appears. The current scorer fits no parameters,
@@ -733,19 +920,23 @@ invalidates stored coefficients and you get quietly wrong predictions with no er
 index.html            entry point — markup only
 web/
   styles.css          all styling
+  favicon.svg
+  js/theme.js         light/dark mode, colour presets, Appearance dialog
   js/csv.js           RFC 4180 read/write
   js/store.js         the five tables in localStorage — mirrors data/schema.py
   js/predict.js       PLACEHOLDER scorer; the seam where the real model lands
   js/preferences.js   the declared-palette page
+  js/layering.js      the layering page
+  js/sync.js          storage folder: auto-save into userdata/, conflicts
   js/app.js           DOM wiring, view tabs, log table, backup & restore
+  js/selectsearch.js  search box for long dropdowns
 data/
   schema.py           record types and validation
   store.py            RatingLog — append-only reads and writes
   portable.py         CSV export/import, the browser bridge
   migrate.py          legacy CSV + taste profile -> five tables
 model/predictor.py    legacy heuristic, being replaced
-ui/                   empty package — the customtkinter app in sillage_app.zip
-                      has not been ported to the new store
+userdata/             YOUR DATA — gitignored; see "Your data"
 tests/                run_all.py · test_data.py · test_portable.py
                       test_web.js · test_bridge.py
 ARCHITECTURE.md

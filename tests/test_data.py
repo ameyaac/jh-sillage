@@ -53,7 +53,7 @@ def test_round_trip_preserves_composition():
     with tempfile.TemporaryDirectory() as tmp:
         log = _log(tmp)
         saved = log.log_perfume(_perfume())
-        assert saved.perfume_id == 1
+        assert saved.perfume_id == "DIO-01"
         assert saved.logged_at, "logged_at should be stamped on write"
 
         loaded = log.perfumes()[0]
@@ -117,13 +117,13 @@ def test_ids_are_max_plus_one_not_length_plus_one():
             log.log_perfume(_perfume(name=f"P{i}"))
 
         rows = list(csv.DictReader(log.perfumes_path.open()))
-        kept = [r for r in rows if r["perfume_id"] != "2"]  # simulate a removal
+        kept = [r for r in rows if r["perfume_id"] != "DIO-02"]  # simulate a removal
         with log.perfumes_path.open("w", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=rows[0].keys())
             writer.writeheader()
             writer.writerows(kept)
 
-        assert log.log_perfume(_perfume(name="P3")).perfume_id == 4
+        assert log.log_perfume(_perfume(name="P3")).perfume_id == "DIO-04"
 
 
 # ── ratings vs predictions ────────────────────────────────────────────────────
@@ -298,7 +298,8 @@ def test_combination_round_trip_and_order():
         a, b = _pair(log)
         combo = log.log_combination(a.perfume_id, b.perfume_id, applied_first="b")
         assert combo.combination_id == 1
-        assert combo.member_ids == (a.perfume_id, b.perfume_id)
+        # Members are stored in id order (CHA-01 before DIO-01), whatever the call order.
+        assert combo.member_ids == tuple(sorted((a.perfume_id, b.perfume_id)))
         assert combo.first_applied_id == b.perfume_id
 
         loaded = log.combinations()[0]
@@ -314,7 +315,7 @@ def test_combination_members_are_canonically_ordered():
         log = _log(tmp)
         a, b = _pair(log)
         combo = log.log_combination(b.perfume_id, a.perfume_id, applied_first="a")
-        assert combo.member_ids == (a.perfume_id, b.perfume_id)
+        assert combo.member_ids == tuple(sorted((a.perfume_id, b.perfume_id)))
         assert combo.first_applied_id == b.perfume_id, "order must survive the swap"
 
 
@@ -364,7 +365,7 @@ def test_pair_ratings_stay_out_of_the_single_perfume_training_set():
         assert len(pairs) == 1
         got_combo, got_a, got_b, rating = pairs[0]
         assert rating == 2.5
-        assert (got_a.name, got_b.name) == ("Sauvage", "Bleu")
+        assert {got_a.name, got_b.name} == {"Sauvage", "Bleu"}
         assert got_combo.combination_id == combo.combination_id
 
 
@@ -437,11 +438,11 @@ def test_combination_predictions_are_kept_apart_from_perfume_ones():
 
 def test_unknown_subject_type_is_refused():
     try:
-        Combination(perfume_id_a=1, perfume_id_b=2).validated()
+        Combination(perfume_id_a="BEL-01", perfume_id_b="BEL-02").validated()
     except ValidationError:
         raise AssertionError("a valid combination must not be refused") from None
     try:
-        Prediction(subject_id=1, value=3.0, subject_type="mixture").validated()
+        Prediction(subject_id="BEL-01", value=3.0, subject_type="mixture").validated()
     except ValidationError:
         pass
     else:
@@ -572,7 +573,7 @@ def test_v2_and_v3_logs_are_upgraded_to_the_current_version_in_place():
     # v2 -> v3 lets perfume_type hold several families; a v2 single family is
     # already a valid one-element list. v3 -> v4 changed no format. Either way the
     # upgrade only rewrites the version.
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 17
     for old in (2, 3, 4, 5):
         with tempfile.TemporaryDirectory() as tmp:
             log = _log(tmp)
@@ -670,11 +671,12 @@ def test_migration_splits_predictions_from_ratings():
         assert {p.value for p in log.predictions()} == {4.2, 3.8}
         assert {p.model_version for p in log.predictions()} == {LEGACY_MODEL_VERSION}
 
-        sauvage = log.perfumes_by_id()[1]
+        sauvage = log.perfumes_by_id()["DIO-01"]
         assert sauvage.perfume_type == "Woody"          # was scent_family
         assert sauvage.perfume_medium == "Spray Perfume (EDT)"
-        assert sauvage.perfume_strength == "Strong"     # legacy field, not dropped
-        assert sauvage.comment == "loved it in summer"  # free text, not dropped
+        # Notes and strength have no column any more; they are kept aside, not lost.
+        kept = (target / "legacy" / "retired-perfume-fields.csv").read_text(encoding="utf-8")
+        assert "loved it in summer" in kept and "Strong" in kept
         assert sauvage.logged_at == "2026-06-19T05:27:00"
 
 
@@ -739,6 +741,100 @@ def test_blank_prediction_columns_never_become_zero():
         )
         assert log.predictions()[0].interval_low is None
 
+
+
+def test_retired_columns_are_dropped_on_open_and_values_kept():
+    """A v12 perfumes.csv still has perfume_strength. Opening the log rewrites it
+    without that column (so appends line up), folding any value into the comment."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "userdata"
+        folder.mkdir()
+        (folder / "_meta.json").write_text(json.dumps({"schema_version": 12}), encoding="utf-8")
+        (folder / "perfumes.csv").write_text(
+            "perfume_id,brand,name,perfume_type,perfume_medium,perfume_strength,"
+            "top_notes,middle_notes,base_notes,comment,logged_at\r\n"
+            "1,Dior,Sauvage,,,Strong,bergamot,,,lovely,2026-01-01T00:00:00\r\n"
+            "2,Chanel,Bleu,,,,grapefruit,,,,2026-01-02T00:00:00\r\n",
+            encoding="utf-8",
+        )
+        log = RatingLog(folder)
+        header = (folder / "perfumes.csv").read_text(encoding="utf-8").splitlines()[0]
+        assert "perfume_strength" not in header
+        assert "comment" not in header
+        kept = (folder / "legacy" / "retired-perfume-fields.csv").read_text(encoding="utf-8").splitlines()
+        assert kept[0] == "perfume_id,field,value,saved_at"
+        assert [line.split(",")[:3] for line in kept[1:]] == [
+            ["DIO-01", "perfume_strength", "Strong"], ["DIO-01", "comment", "lovely"]]
+        # Appending after the rewrite lines up with the new header.
+        added = log.log_perfume(Perfume(brand="Le Labo", name="Santal 33", base_notes=["sandalwood"]))
+        assert log.perfumes_by_id()[added.perfume_id].base_notes == ["Sandalwood"] or \
+            log.perfumes_by_id()[added.perfume_id].base_notes == ["sandalwood"]
+        assert json.loads((folder / "_meta.json").read_text(encoding="utf-8"))["schema_version"] == 17
+
+
+
+def test_perfume_codes_brand_prefix_and_base36_counter():
+    from data.schema import code_prefix, next_code
+
+    assert code_prefix("Bellavita") == "BEL"
+    assert code_prefix("moody") == "MOO"
+    assert code_prefix("Hermès") == "HER"
+    assert code_prefix("4711") == "471"
+    assert code_prefix("YS") == "YSX"
+    assert code_prefix("") == "XXX"
+    assert next_code("Bellavita", []) == "BEL-01"
+    assert next_code("Bellavita", ["BEL-09"]) == "BEL-0A"
+    assert next_code("Bellavita", ["BEL-0Z"]) == "BEL-10"
+    assert next_code("Bellavita", ["BEL-ZZ"]) == "BEL-100"
+    # Brands sharing a prefix share the counter, so codes never collide.
+    assert next_code("Bella Freud", ["BEL-03", "MOO-07"]) == "BEL-04"
+
+
+def test_numeric_ids_become_codes_and_every_reference_follows():
+    """A v15 folder: numeric perfume_id plus a perfume_code column, and pairs,
+    ratings and predictions pointing at the numbers. Opening it makes the codes the
+    ids and rewires every reference, without touching combination ids."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "userdata"
+        folder.mkdir()
+        (folder / "_meta.json").write_text(json.dumps({"schema_version": 15}), encoding="utf-8")
+        (folder / "perfumes.csv").write_text(
+            "perfume_id,perfume_code,brand,name,perfume_type,perfume_medium,top_notes,middle_notes,base_notes,logged_at\r\n"
+            "1,BEL-01,Bellavita,CEO Man,,,lemon,,,2026-01-01T00:00:00\r\n"
+            "2,MOO-01,moody,Amber Oudh,,,amber,,,2026-01-02T00:00:00\r\n"
+            "3,,Bellavita,Klub Man,,,lemon,,,2026-01-03T00:00:00\r\n",
+            encoding="utf-8",
+        )
+        (folder / "combinations.csv").write_text(
+            "combination_id,perfume_id_a,perfume_id_b,applied_first,comment,created_at\r\n"
+            "1,2,3,a,,2026-01-04T00:00:00\r\n", encoding="utf-8")
+        (folder / "ratings.csv").write_text(
+            "rating_id,subject_type,subject_id,rating,context,rated_at\r\n"
+            "1,perfume,1,4.5,,2026-01-05T00:00:00\r\n"
+            "2,perfume,3,3,,2026-01-05T00:00:00\r\n"
+            "3,combination,1,4,,2026-01-06T00:00:00\r\n", encoding="utf-8")
+        (folder / "predictions.csv").write_text(
+            "prediction_id,subject_type,subject_id,value,interval_low,interval_high,model_version,spec_hash,predicted_at\r\n"
+            "1,perfume,2,3.9,,,legacy,,2026-01-02T00:00:00\r\n", encoding="utf-8")
+
+        log = RatingLog(folder)
+        assert [p.perfume_id for p in log.perfumes()] == ["BEL-01", "MOO-01", "BEL-02"]
+        header = (folder / "perfumes.csv").read_text(encoding="utf-8").splitlines()[0]
+        assert "perfume_code" not in header
+        assert dict((p.name, r) for p, r in log.training_set()) == {"CEO Man": 4.5, "Klub Man": 3.0}
+        assert log.predictions()[0].subject_id == "MOO-01"
+        combo = log.combinations()[0]
+        assert combo.combination_id == 1
+        # Canonical order is by id now (BEL-02 < MOO-01); applied_first followed the
+        # swap, so it still points at Amber Oudh, which went on first.
+        assert combo.member_ids == ("BEL-02", "MOO-01")
+        assert combo.first_applied_id == "MOO-01"
+        assert log.rating_events()[2].subject_id == 1
+
+        added = log.log_perfume(Perfume(brand="Bellavita", name="Date", top_notes=["date"]))
+        assert added.perfume_id == "BEL-03"
+        again = RatingLog(folder)
+        assert [p.perfume_id for p in again.perfumes()] == ["BEL-01", "MOO-01", "BEL-02", "BEL-03"]
 
 def _run_all() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

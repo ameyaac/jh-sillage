@@ -29,6 +29,8 @@ from .schema import (
     PREDICTION_FIELDS,
     PREFERENCE_FIELDS,
     RATING_FIELDS,
+    ADDED_FIELDS,
+    RETIRED_FIELDS,
     SUBJECT_COMBINATION,
     SUBJECT_PERFUME,
     Combination,
@@ -37,6 +39,8 @@ from .schema import (
     PreferenceDeclaration,
     RatingEvent,
     ValidationError,
+    needs_id_upgrade,
+    upgrade_perfume_ids,
 )
 from .store import (
     COMBINATIONS_FILE,
@@ -77,6 +81,9 @@ class TransferReport:
     replaced: bool = False
     tables: dict[str, TableReport] = field(default_factory=dict)
     unrecognised: list[str] = field(default_factory=list)
+    # (perfume id, column, value) from columns the schema no longer has; saved to
+    # the log's legacy/retired-perfume-fields.csv when applied.
+    retired: list[tuple[str, str, str]] = field(default_factory=list)
 
     @property
     def accepted(self) -> int:
@@ -140,7 +147,9 @@ def identify(path: Path) -> str | None:
         return None
     found = {h.strip() for h in header}
     for name, (_, fields, _, _) in TABLES.items():
-        if found == set(fields):
+        # An older file may still carry a retired column; it is the same table.
+        found_now = found - set(RETIRED_FIELDS.get(name, ()))
+        if found_now in (set(fields), set(fields) - set(ADDED_FIELDS.get(name, ()))):
             return name
     return None
 
@@ -181,6 +190,14 @@ def import_files(
     if not by_table:
         return report
 
+    # Backups from before v16 number their perfumes; convert to codes (BEL-01)
+    # everywhere first, so validation and references work on the current ids.
+    if needs_id_upgrade(by_table.get("perfumes") or []) or any(
+        name in by_table for name in ("combinations", "ratings", "predictions")
+    ):
+        by_table, _, retired = upgrade_perfume_ids(by_table)
+        report.retired.extend(retired)
+
     if apply and not replace:
         existing = any(
             (log.dir / filename).exists() and (log.dir / filename).stat().st_size > 0
@@ -193,7 +210,7 @@ def import_files(
             )
 
     # Ids that will exist after this import, for referential checks.
-    known: dict[str, set[int]] = {"perfumes": set(), "combinations": set()}
+    known: dict[str, set] = {"perfumes": set(), "combinations": set()}
     validated: dict[str, list[dict[str, str]]] = {}
 
     for name in IMPORT_ORDER:
@@ -243,12 +260,13 @@ def import_files(
                 writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
                 writer.writeheader()
                 writer.writerows(validated[name])
+        log.keep_retired_values(report.retired)
 
     return report
 
 
 def _referential_problem(
-    table: str, record: object, known: dict[str, set[int]]
+    table: str, record: object, known: dict[str, set]
 ) -> str | None:
     """Reject rows pointing at things the import doesn't contain."""
     if table == "combinations":

@@ -29,7 +29,7 @@
   function label(p) {
     if (!p) return '';
     var name = [p.brand, p.name].filter(Boolean).join(' — ');
-    return name || 'Entry #' + p.perfume_id;
+    return name ? p.perfume_id + '  ' + name : String(p.perfume_id);
   }
 
   /* Pool two pyramids layer by layer; case-insensitive de-duplication so a note
@@ -57,7 +57,7 @@
 
   function selected() {
     var byId = Store.perfumesById();
-    return { a: byId[Number($('layerA').value)] || null, b: byId[Number($('layerB').value)] || null };
+    return { a: byId[$('layerA').value] || null, b: byId[$('layerB').value] || null };
   }
 
   function appliedFirst() {
@@ -68,7 +68,7 @@
   function fillSelect(select, perfumes, keep) {
     select.innerHTML = '<option value="">— choose a perfume —</option>' +
       perfumes.slice().reverse().map(function (p) {
-        return '<option value="' + p.perfume_id + '">' + ui.esc(label(p)) + '</option>';
+        return '<option value="' + ui.esc(p.perfume_id) + '">' + ui.esc(label(p)) + '</option>';
       }).join('');
     if (keep && Store.perfumesById()[keep]) select.value = keep;
   }

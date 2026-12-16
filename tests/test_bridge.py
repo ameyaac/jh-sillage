@@ -137,7 +137,9 @@ def test_browser_export_survives_awkward_text_and_notes():
         assert any(e.context == "hot afternoon" for e in log.rating_events())
         combo, a, b, rating = log.pair_training_set()[0]
         assert rating == 4.0
-        assert combo.first_applied_id == b.perfume_id
+        # Chanel Bleu went on first in the browser; members are stored in id order,
+        # so check which perfume applied_first points at, not its position.
+        assert log.perfumes_by_id()[combo.first_applied_id].name == "Bleu EDP"
 
         # The browser's prediction is a prediction, not a training target.
         assert [p.model_version for p in log.predictions()] == ["legacy-heuristic-js"]
@@ -206,6 +208,43 @@ def test_python_export_imports_back_into_the_browser():
         assert payload["summary"]["perfumes"] == log.summary()["perfumes"]
         assert payload["summary"]["rated"] == log.summary()["rated"]
         assert payload["summary"]["mean_rating"] == log.summary()["mean_rating"]
+
+
+def _node_json(*args: str) -> dict:
+    if NODE is None:
+        raise SkipTest("node not installed")
+    result = subprocess.run(
+        [NODE, str(REPO / "tests" / "test_web.js"), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_storage_folder_is_a_python_log_and_back():
+    """The page's storage folder *is* a RatingLog directory, both ways.
+
+    The browser saves into a folder (as sync.js does when you pick `userdata/`);
+    Python opens it directly — the `_meta.json` check included — and appends a
+    rating; a fresh browser then opens the same folder and sees that rating.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "userdata"
+        js = _node_json("--emit-folder", str(folder))
+        assert js["status"] == "connected", js
+
+        log = RatingLog(folder)
+        assert len(log.perfumes()) == js["perfumes"]
+        assert len(log.rating_events()) == js["rating_events"]
+
+        first = log.perfumes()[0]
+        log.log_rating(first.perfume_id, 2.0)
+
+        back = _node_json("--read-folder", str(folder))
+        assert back["status"] == "connected", back
+        assert back["perfumes"] == js["perfumes"]
+        assert back["rating_events"] == js["rating_events"] + 1
 
 
 def _run_all() -> int:

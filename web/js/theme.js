@@ -94,7 +94,10 @@
       display: "Georgia, 'Times New Roman', serif", body: "Georgia, 'Times New Roman', serif" },
     system: { label: 'System', hint: 'Device font',
       display: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
-      body: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" }
+      body: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" },
+    mono: { label: 'Mono', hint: 'Monospace',
+      display: "'JetBrains Mono', ui-monospace, 'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace",
+      body: "'JetBrains Mono', ui-monospace, 'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" }
   };
 
   var RADIUS = { sharp: 0.35, soft: 1, round: 1.7 };

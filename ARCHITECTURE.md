@@ -480,7 +480,12 @@ web/
   js/csv.js             RFC 4180 read/write
   js/store.js           mirror of data/schema.py, in localStorage
   js/predict.js         the seam where the exported model lands
-  js/app.js             DOM wiring, log table, backup & restore
+  js/theme.js           appearance: mode, presets, custom colours
+  js/preferences.js     declared-palette page
+  js/layering.js        layering page
+  js/sync.js            storage folder: auto-save to userdata/, reconcile, conflicts
+  js/app.js             DOM wiring, log table (edit/delete/search/pages), backup & restore
+  js/selectsearch.js    filter box for long dropdowns
 ```
 
 Python is the source of truth. The page reimplements featurization, the ridge solve,
@@ -496,15 +501,27 @@ it, so the test does.
 
 ### 9.1 What the storage layer actually looks like
 
-Five append-only tables, not one mutable one:
+Five append-only tables, not one mutable one. The one exception is deliberate and
+narrow: the page can edit a `perfumes.csv` row in place (same id, same `logged_at`) to
+fix data-entry mistakes, so ratings keep pointing at the corrected composition. Ratings,
+predictions and preferences stay strictly append-only.
 
 | Table | Holds | Why separate |
 |---|---|---|
-| `perfumes.csv` | immutable compositions, notes exactly as typed | normalisation is the feature layer's job, so the log stays lossless |
+| `perfumes.csv` | compositions, notes exactly as typed, keyed by a readable `perfume_id` (BEL-01: brand prefix + base-36 counter) that pairs, ratings and predictions point at; editable in place for corrections (v13–v14 dropped the unused `perfume_strength` and `comment` columns; filled-in values are kept in `legacy/retired-perfume-fields.csv`) | normalisation is the feature layer's job, so the log stays lossless |
 | `combinations.csv` | layered pairs, **by reference** to their members | the blend is derived, so a lexicon fix propagates instead of leaving stale copies |
 | `ratings.csv` | timestamped rating *events* | re-rating appends; drift is measurable rather than overwritten |
 | `predictions.csv` | what the model claimed, with version + spec hash | accountability, and it keeps predictions out of the training path |
 | `preferences.csv` | taste the user *declared*, on a signed [-1,1] scale | §4.3's prior mean, expressed as data; off the rating scale so it can never be read as a target |
+
+**One directory, two writers.** With a storage folder connected, the page rewrites
+the five files whole (each swapped in atomically) while Python appends rows to them.
+They never write blindly over each other: the page compares file modification times
+before every save, and if anything changed since it last read the folder it stops and
+asks instead of writing. `_meta.json` is checked and upgraded by the same rules on both
+sides. `sync.js` reaches storage only through a four-method target
+(`permission` / `read` / `stamps` / `write`), which is the seam a database backend would
+slot into later without touching the reconcile logic.
 
 Ratings and predictions are polymorphic over their subject (`perfume` or
 `combination`), because a layered pair is judged on the same 1–5 scale and the

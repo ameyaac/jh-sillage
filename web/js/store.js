@@ -33,12 +33,31 @@
    *            single-family cell is already a valid one-element v3 list.
    *   v3 -> v4 no format change: layering page, deleting entries, themes.
    *   v4 -> v5 no format change: Appearance became a centred dialog.
-   *   v5 -> v6 no format change: Appearance dialog flows as one column. */
-  var SCHEMA_VERSION = 6;
-  var STORAGE_KEY = 'sillage.log.v6';
-  var LEGACY_STORAGE_KEYS = ['sillage.log.v5', 'sillage.log.v4', 'sillage.log.v3', 'sillage.log.v2', 'sillage.log.v1'];
+   *   v5 -> v6 no format change: Appearance dialog flows as one column.
+   *   v6 -> v7 no format change: perfumes can be edited in place.
+   *   v7 -> v8 no format change: log search and pages, searchable long dropdowns.
+   *   v8 -> v9 no format change: brand name autocomplete.
+   *   v9 -> v10 no format change: brand autocomplete is inline type-ahead from the log.
+   *   v10 -> v11 no format change: optional storage folder (sync.js).
+   *   v11 -> v12 no format change: top bar overflow menu on narrow screens.
+   *   v12 -> v13 perfumes drop the unused perfume_strength field (a filled-in
+   *            value is appended to the comment), and the log moves to one fixed
+   *            localStorage key that no longer changes with the version.
+   *   v13 -> v14 perfumes drop the unused comment field too. A filled-in comment or
+   *            strength in an imported file is counted in the import report; the
+   *            Python side saves such values to legacy/retired-perfume-fields.csv.
+   *   v14 -> v15 perfumes gained perfume_code (BEL-01).
+   *   v15 -> v16 the code becomes perfume_id itself; pairs, ratings and
+   *            predictions are rewired to it (upgradePerfumeIds).
+   *   v16 -> v17 no format change: index.html links CSS/JS with ?v=<version>. */
+  var SCHEMA_VERSION = 17;
+  /* One fixed key from v13 on. Before that every version used its own key
+   * ('sillage.log.v12', ...), so a tab still running an older page kept saving
+   * where the newer page never looked. The schema version lives inside the JSON. */
+  var STORAGE_KEY = 'sillage.log';
+  var LEGACY_STORAGE_KEYS = ['sillage.log.v12', 'sillage.log.v11', 'sillage.log.v10', 'sillage.log.v9', 'sillage.log.v8', 'sillage.log.v7', 'sillage.log.v6', 'sillage.log.v5', 'sillage.log.v4', 'sillage.log.v3', 'sillage.log.v2', 'sillage.log.v1'];
   /* Schema versions this build can read and upgrade in place. */
-  var UPGRADABLE_FROM = [1, 2, 3, 4, 5];
+  var UPGRADABLE_FROM = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
   var NOTE_SEPARATOR = ';';
   var MIN_RATING = 1.0, MAX_RATING = 5.0, RATING_STEP = 0.5;
 
@@ -67,7 +86,115 @@
   var AXES = ['sweet', 'fresh', 'warm', 'woody', 'green', 'spicy', 'animalic', 'powdery'];
 
   var PERFUME_FIELDS = ['perfume_id', 'brand', 'name', 'perfume_type', 'perfume_medium',
-    'perfume_strength', 'top_notes', 'middle_notes', 'base_notes', 'comment', 'logged_at'];
+    'top_notes', 'middle_notes', 'base_notes', 'logged_at'];
+  /* Columns a table used to have: still accepted when reading, never written. */
+  var RETIRED_FIELDS = { perfumes: ['perfume_strength', 'comment', 'perfume_code'] };
+  /* Columns added later: a file from before them is still the same table. */
+  var ADDED_FIELDS = {};
+
+  /* ── perfume ids ── mirrors data/schema.py exactly.
+   * From v16 a perfume's id IS its code: BEL-01 — first three letters/digits of the
+   * brand, then a per-prefix counter of at least two base-36 characters (01..09,
+   * 0A..0Z, 10..ZZ, 100...), which sorts correctly as text. Brands sharing a prefix
+   * share the counter, so an id is always unique. Given once, never changed.
+   * Pairs, ratings and predictions point at it; combination ids stay numbers. */
+  var ID_PATTERN = /^[A-Z0-9]{3}-[0-9A-Z]{2,}$/;
+
+  function codePrefix(brand) {
+    var plain = String(brand || '').normalize('NFKD').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    return plain ? (plain + 'XX').slice(0, 3) : 'XXX';
+  }
+
+  function nextCode(brand, existing) {
+    var prefix = codePrefix(brand), highest = 0;
+    (existing || []).forEach(function (code) {
+      code = String(code || '');
+      if (ID_PATTERN.test(code) && code.slice(0, 3) === prefix) {
+        highest = Math.max(highest, parseInt(code.slice(4), 36));
+      }
+    });
+    var n = (highest + 1).toString(36).toUpperCase();
+    return prefix + '-' + (n.length < 2 ? '0' + n : n);
+  }
+
+  function cleanId(value) {
+    return String(value === undefined || value === null ? '' : value).trim().toUpperCase();
+  }
+
+  function asPerfumeId(value, label) {
+    var id = cleanId(value);
+    if (!ID_PATTERN.test(id)) fail((label || 'perfume id') + ' "' + value + '" is not like BEL-01');
+    return id;
+  }
+
+  /* Mirrors schema.upgrade_perfume_ids: numeric perfume ids (before v16) become
+   * codes everywhere they appear. A v15 perfume_code is reused as the new id; the
+   * rest get the next code for their brand in old-id order. Works on stored
+   * records and on CSV rows alike. Returns { tables, changed }. */
+  function upgradePerfumeIds(tables, reserved) {
+    var perfumes = (tables.perfumes || []).map(function (r) { return Object.assign({}, r); });
+    var used = (reserved || []).slice(), mapping = Object.create(null), pending = [];
+    perfumes.forEach(function (row) {
+      var old = cleanId(row.perfume_id);
+      if (ID_PATTERN.test(old) && used.indexOf(old) === -1) {
+        if (!(old in mapping)) mapping[old] = old;
+        used.push(old);
+        return;
+      }
+      var code = cleanId(row.perfume_code);
+      if (ID_PATTERN.test(code) && used.indexOf(code) === -1 && !(old in mapping)) {
+        mapping[old] = code;
+        used.push(code);
+        return;
+      }
+      pending.push(row);
+    });
+    function order(row) { var n = Number(cleanId(row.perfume_id)); return isFinite(n) ? n : Infinity; }
+    pending.slice().sort(function (a, b) { return order(a) - order(b); }).forEach(function (row) {
+      var old = cleanId(row.perfume_id);
+      if (old in mapping) return;   /* duplicate id: validation rejects the second */
+      mapping[old] = nextCode(row.brand, used);
+      used.push(mapping[old]);
+    });
+    perfumes.forEach(function (row) {
+      var old = cleanId(row.perfume_id);
+      row.perfume_id = old in mapping ? mapping[old] : row.perfume_id;
+      delete row.perfume_code;
+    });
+    function remap(v) { var k = cleanId(v); return k in mapping ? mapping[k] : v; }
+    var out = Object.assign({}, tables);
+    if (tables.perfumes) out.perfumes = perfumes;
+    if (tables.combinations) {
+      out.combinations = tables.combinations.map(function (c) {
+        return Object.assign({}, c, { perfume_id_a: remap(c.perfume_id_a), perfume_id_b: remap(c.perfume_id_b) });
+      });
+    }
+    ['ratings', 'predictions'].forEach(function (name) {
+      if (!tables[name]) return;
+      out[name] = tables[name].map(function (r) {
+        var kind = String(r.subject_type || SUBJECT_PERFUME).trim().toLowerCase();
+        return kind === SUBJECT_PERFUME ? Object.assign({}, r, { subject_id: remap(r.subject_id) }) : r;
+      });
+    });
+    var changed = Object.keys(mapping).some(function (k) { return mapping[k] !== k; });
+    return { tables: out, changed: changed };
+  }
+
+  /* Mirrors schema.retired_values: the non-empty retired values a row carries. */
+  function retiredValues(table, row) {
+    return (RETIRED_FIELDS[table] || []).filter(function (col) {
+      if (col === 'perfume_code') return false;   /* became perfume_id; nothing lost */
+      return String((row && row[col]) || '').trim() !== '';
+    });
+  }
+
+  function stripRetired(table, record) {
+    var cols = RETIRED_FIELDS[table] || [];
+    if (!cols.some(function (c) { return c in record; })) return record;
+    var copy = Object.assign({}, record);
+    cols.forEach(function (c) { delete copy[c]; });
+    return copy;
+  }
   var COMBINATION_FIELDS = ['combination_id', 'perfume_id_a', 'perfume_id_b',
     'applied_first', 'comment', 'created_at'];
   var RATING_FIELDS = ['rating_id', 'subject_type', 'subject_id', 'rating', 'context', 'rated_at'];
@@ -177,7 +304,11 @@
     if (SUBJECT_TYPES.indexOf(kind) === -1) {
       fail('subject_type must be one of ' + SUBJECT_TYPES.join(', ') + ', got "' + subjectType + '"');
     }
-    return { subject_type: kind, subject_id: asInt(subjectId, 'subject_id') };
+    /* A perfume subject is a perfume id (BEL-01); a combination one is a number. */
+    return {
+      subject_type: kind,
+      subject_id: kind === SUBJECT_PERFUME ? asPerfumeId(subjectId, 'subject_id') : asInt(subjectId, 'subject_id')
+    };
   }
 
   function validateRating(value) {
@@ -202,29 +333,28 @@
     var base = cleanNotes(record.base_notes, 'base');
     if (!top.length && !middle.length && !base.length) fail('a perfume needs at least one note');
     return {
-      perfume_id: record.perfume_id,
+      perfume_id: record.perfume_id === undefined || record.perfume_id === null
+        ? record.perfume_id : asPerfumeId(record.perfume_id, 'perfume_id'),
       brand: str(record.brand),
       name: str(record.name),
       perfume_type: formatNotes(cleanFamilies(record.perfume_type)),
       perfume_medium: str(record.perfume_medium),
-      perfume_strength: str(record.perfume_strength),
       top_notes: top,
       middle_notes: middle,
       base_notes: base,
-      comment: str(record.comment),
       logged_at: str(record.logged_at)
     };
   }
 
   function validateCombination(record) {
-    var a = asInt(record.perfume_id_a, 'perfume_id_a');
-    var b = asInt(record.perfume_id_b, 'perfume_id_b');
+    var a = asPerfumeId(record.perfume_id_a, 'perfume_id_a');
+    var b = asPerfumeId(record.perfume_id_b, 'perfume_id_b');
     if (a === b) fail('a combination needs two different perfumes (got ' + a + ' twice)');
     var applied = str(record.applied_first).toLowerCase();
     if (APPLIED_FIRST_VALUES.indexOf(applied) === -1) {
       fail('applied_first must be one of "", "a", "b", got "' + record.applied_first + '"');
     }
-    /* Canonical ascending order, with applied_first following the swap so it keeps
+    /* Canonical order (by id, as text), with applied_first following the swap so it keeps
      * pointing at the same physical perfume. */
     if (a > b) {
       var t = a; a = b; b = t;
@@ -328,11 +458,10 @@
       return {
         perfume_id: String(p.perfume_id), brand: p.brand, name: p.name,
         perfume_type: p.perfume_type, perfume_medium: p.perfume_medium,
-        perfume_strength: p.perfume_strength,
         top_notes: formatNotes(p.top_notes),
         middle_notes: formatNotes(p.middle_notes),
         base_notes: formatNotes(p.base_notes),
-        comment: p.comment, logged_at: p.logged_at
+        logged_at: p.logged_at
       };
     },
     combinations: function (c) {
@@ -369,13 +498,13 @@
   var FROM_ROW = {
     perfumes: function (row) {
       return {
-        perfume_id: asInt(row.perfume_id, 'perfume_id'),
+        perfume_id: asPerfumeId(row.perfume_id, 'perfume_id'),
         brand: row.brand, name: row.name, perfume_type: row.perfume_type,
-        perfume_medium: row.perfume_medium, perfume_strength: row.perfume_strength,
+        perfume_medium: row.perfume_medium,
         top_notes: parseNotes(row.top_notes),
         middle_notes: parseNotes(row.middle_notes),
         base_notes: parseNotes(row.base_notes),
-        comment: row.comment || '', logged_at: row.logged_at || ''
+        logged_at: row.logged_at || ''
       };
     },
     combinations: function (row) {
@@ -432,11 +561,11 @@
     try {
       raw = root.localStorage.getItem(STORAGE_KEY);
       if (!raw) {
-        /* Nothing at the current key — look for an older one and upgrade it. */
-        for (var i = 0; i < LEGACY_STORAGE_KEYS.length; i++) {
-          var legacy = root.localStorage.getItem(LEGACY_STORAGE_KEYS[i]);
-          if (legacy) { raw = legacy; upgradedFrom = LEGACY_STORAGE_KEYS[i]; break; }
-        }
+        /* First run on the fixed key: take the older copy with the most recent
+         * activity, not simply the highest version — a stale tab may have kept
+         * saving into an older key after a newer page had copied it. */
+        var best = olderCopies()[0];
+        if (best) { raw = root.localStorage.getItem(best.key); upgradedFrom = best.key; }
       }
     } catch (err) {
       /* Private browsing can deny storage entirely. The app still works for the
@@ -453,7 +582,17 @@
         IMPORT_ORDER.forEach(function (table) {
           if (Array.isArray(parsed[table])) state[table] = parsed[table];
         });
-        if (version !== SCHEMA_VERSION) {
+        state.perfumes = state.perfumes.map(function (p) { return stripRetired('perfumes', p); });
+        var upgraded = upgradePerfumeIds(state);
+        var coded = upgraded.changed;
+        if (coded) {
+          IMPORT_ORDER.forEach(function (table) { state[table] = upgraded.tables[table] || state[table]; });
+          /* Pair members are kept in id order; with codes that order can differ. */
+          state.combinations = state.combinations.map(function (c) {
+            try { return validateCombination(c); } catch (err) { return c; }
+          });
+        }
+        if (version !== SCHEMA_VERSION || upgradedFrom || coded) {
           /* Additive upgrade: tables absent in the old version stay empty. Persist
            * under the new key so this happens once, and leave the old key alone as
            * an accidental backup. */
@@ -471,14 +610,106 @@
     return state;
   }
 
+  /* ── older copies in this browser ────────────────────────────────────────────
+   * Up to v12 each version saved under its own key. Those keys are never deleted,
+   * so anything saved by an older page is still here; this lists them, freshest
+   * first, for the Backup page to offer as downloads. */
+
+  function latestStamp(parsed) {
+    var latest = '';
+    IMPORT_ORDER.forEach(function (table) {
+      (parsed[table] || []).forEach(function (record) {
+        Object.keys(record).forEach(function (k) {
+          if (/_at$/.test(k) && typeof record[k] === 'string' && record[k] > latest) latest = record[k];
+        });
+      });
+    });
+    return latest;
+  }
+
+  function storageKeys() {
+    var keys = LEGACY_STORAGE_KEYS.slice();
+    try {
+      var ls = root.localStorage;
+      if (typeof ls.length === 'number' && typeof ls.key === 'function') {
+        for (var i = 0; i < ls.length; i++) {
+          var k = ls.key(i);
+          if (/^sillage\.log\.v\d+$/.test(k) && keys.indexOf(k) === -1) keys.push(k);
+        }
+      }
+    } catch (err) { /* storage unavailable: nothing to list */ }
+    return keys;
+  }
+
+  function olderCopies() {
+    var out = [];
+    storageKeys().forEach(function (key) {
+      var raw;
+      try { raw = root.localStorage.getItem(key); } catch (err) { return; }
+      if (!raw) return;
+      var parsed;
+      try { parsed = JSON.parse(raw); } catch (err) { return; }
+      if (!parsed || typeof parsed !== 'object') return;
+      out.push({
+        key: key,
+        schema_version: parsed.schema_version,
+        perfumes: (parsed.perfumes || []).length,
+        ratings: (parsed.ratings || []).length,
+        combinations: (parsed.combinations || []).length,
+        preferences: (parsed.preferences || []).length,
+        latest: latestStamp(parsed)
+      });
+    });
+    return out.sort(function (a, b) {
+      return a.latest < b.latest ? 1 : a.latest > b.latest ? -1 :
+        (Number(b.schema_version) || 0) - (Number(a.schema_version) || 0);
+    });
+  }
+
+  /* The five CSVs for one older copy, exactly as a backup download would write
+   * them — so it can be restored through the normal import. */
+  function exportOlderCopy(key) {
+    var parsed = upgradePerfumeIds(JSON.parse(root.localStorage.getItem(key) || '{}')).tables;
+    return IMPORT_ORDER.map(function (table) {
+      var spec = TABLES[table];
+      var rows = (parsed[table] || []).map(function (record) { return TO_ROW[table](record); });
+      var stem = key.replace(/^sillage\.log\./, '');
+      return { table: table, name: stem + '-' + spec.file, text: Csv.toCsv(spec.fields, rows), rows: rows.length };
+    });
+  }
+
+  /* Another tab saved: take its version instead of overwriting it with ours. */
+  var reloadListeners = [];
+  function onReload(fn) { reloadListeners.push(fn); }
+  if (root.addEventListener) {
+    root.addEventListener('storage', function (event) {
+      if (event.key !== STORAGE_KEY || !event.newValue) return;
+      state = null;
+      load();
+      reloadListeners.forEach(function (fn) {
+        try { fn(); } catch (err) { console.error('Sillage: reload listener failed', err); }
+      });
+    });
+  }
+
+  /* Called after every save, so sync.js can mirror the change to the storage
+   * folder. A failing listener must not stop the save or the other listeners. */
+  var saveListeners = [];
+  function onSave(fn) { saveListeners.push(fn); }
+
   function save() {
+    var ok;
     try {
       root.localStorage.setItem(STORAGE_KEY, JSON.stringify(load()));
-      return true;
+      ok = true;
     } catch (err) {
       console.error('Sillage: could not persist the log', err);
-      return false;
+      ok = false;
     }
+    saveListeners.forEach(function (fn) {
+      try { fn(); } catch (err) { console.error('Sillage: save listener failed', err); }
+    });
+    return ok;
   }
 
   function nextId(table) {
@@ -494,9 +725,25 @@
 
   function logPerfume(input) {
     var record = validatePerfume(input);
-    record.perfume_id = nextId('perfumes');
+    record.perfume_id = nextCode(record.brand, load().perfumes.map(function (p) { return p.perfume_id; }));
     record.logged_at = record.logged_at || nowStamp();
     load().perfumes.push(record);
+    save();
+    return record;
+  }
+
+  /* Edit in place: same id and logged_at, so ratings, predictions and layering
+   * pairs that point at this perfume keep pointing at it. */
+  function updatePerfume(perfumeId, input) {
+    var id = asPerfumeId(perfumeId, 'perfumeId');
+    var list = load().perfumes;
+    var index = -1;
+    for (var i = 0; i < list.length; i++) if (list[i].perfume_id === id) { index = i; break; }
+    if (index === -1) fail('no perfume with id ' + id);
+    var record = validatePerfume(Object.assign({}, input, { perfume_id: undefined }));
+    record.perfume_id = id;                           /* an id never changes */
+    record.logged_at = list[index].logged_at;
+    list[index] = record;
     save();
     return record;
   }
@@ -534,7 +781,7 @@
     var subjectType, subjectId;
     if (hasPerfume) {
       subjectType = SUBJECT_PERFUME;
-      subjectId = asInt(opts.perfumeId, 'perfumeId');
+      subjectId = asPerfumeId(opts.perfumeId, 'perfumeId');
       if (!perfumesById()[subjectId]) fail('no perfume with id ' + subjectId);
     } else {
       subjectType = SUBJECT_COMBINATION;
@@ -610,6 +857,26 @@
 
   function perfumes() { return load().perfumes.slice(); }
   function combinations() { return load().combinations.slice(); }
+
+  /* Distinct brands already in the log, most-used first, then A–Z. Brands that
+   * differ only in case or spacing ("dior", "Dior ") count as one, spelled the way
+   * it was most recently logged. */
+  function brands() {
+    var byKey = Object.create(null);
+    load().perfumes.forEach(function (p) {
+      var name = String(p.brand || '').trim().replace(/\s+/g, ' ');
+      if (!name) return;
+      var key = name.toLowerCase();
+      var entry = byKey[key] || (byKey[key] = { name: name, count: 0 });
+      entry.count++;
+      entry.name = name;
+    });
+    return Object.keys(byKey).map(function (k) { return byKey[k]; })
+      .sort(function (a, b) {
+        return b.count - a.count || a.name.localeCompare(b.name);
+      })
+      .map(function (e) { return e.name; });
+  }
 
   function perfumesById() {
     var out = Object.create(null);
@@ -797,9 +1064,14 @@
   /* Identify by header row, not filename — a browser download renamed to
    * "perfumes (1).csv" still lands in the right table. */
   function identify(header) {
-    var found = (header || []).map(function (h) { return String(h).trim(); }).sort().join('|');
+    var cols = (header || []).map(function (h) { return String(h).trim(); });
     for (var table in TABLES) {
-      if (TABLES[table].fields.slice().sort().join('|') === found) return table;
+      /* An older file may still carry a retired column; it is the same table. */
+      var retired = RETIRED_FIELDS[table] || [], added = ADDED_FIELDS[table] || [];
+      var found = cols.filter(function (c) { return retired.indexOf(c) === -1; }).sort().join('|');
+      var full = TABLES[table].fields.slice().sort().join('|');
+      var before = TABLES[table].fields.filter(function (f) { return added.indexOf(f) === -1; }).sort().join('|');
+      if (found === full || found === before) return table;
     }
     return null;
   }
@@ -822,7 +1094,7 @@
 
   /* files: [{name, text}]. Returns a report; nothing is written unless apply. */
   function prepareImport(files) {
-    var report = { tables: {}, unrecognised: [], accepted: 0, rejected: 0, staged: {} };
+    var report = { tables: {}, unrecognised: [], accepted: 0, rejected: 0, staged: {}, retired: 0 };
     var collected = {};
 
     (files || []).forEach(function (file) {
@@ -831,6 +1103,11 @@
       if (!table) { report.unrecognised.push(file.name); return; }
       collected[table] = (collected[table] || []).concat(parsed.rows);
     });
+
+    /* Filled-in values of removed columns, counted before they are dropped. */
+    (collected.perfumes || []).forEach(function (row) { report.retired += retiredValues('perfumes', row).length; });
+    /* Backups from before v16 number their perfumes: convert to codes everywhere. */
+    collected = upgradePerfumeIds(collected).tables;
 
     var known = { perfumes: Object.create(null), combinations: Object.create(null) };
 
@@ -875,6 +1152,18 @@
   /* Replace-only, on purpose. Merging two logs needs id remapping, and a
    * half-correct remap silently attaches ratings to the wrong perfume — the exact
    * class of bug this schema exists to prevent. */
+  /* True when a prepared import holds exactly what the log holds now, compared as
+   * the CSV text each would export — so formatting differences in the source files
+   * (quoting, a BOM, line endings) don't count as a difference. */
+  function matchesImport(report) {
+    return IMPORT_ORDER.every(function (table) {
+      var spec = TABLES[table];
+      var staged = (report && report.staged && report.staged[table]) || [];
+      return Csv.toCsv(spec.fields, staged.map(TO_ROW[table])) ===
+        Csv.toCsv(spec.fields, load()[table].map(TO_ROW[table]));
+    });
+  }
+
   function applyImport(report) {
     var next = emptyState();
     IMPORT_ORDER.forEach(function (table) {
@@ -896,8 +1185,9 @@
    * record that no longer exists: a rating or prediction for a deleted subject
    * would otherwise be an orphan that silently skews summaries and exports.
    *
-   * Ids are max + 1, so deleting the newest perfume frees its id for the next one.
-   * That is safe because the cascade has removed every reference to it. */
+   * Ids are max + 1 per brand prefix, so deleting the newest perfume of a brand
+   * frees its id for the next one. That is safe because the cascade has removed
+   * every reference to it. */
 
   function isAbout(record, subjectType, ids) {
     return record.subject_type === subjectType && ids[record.subject_id];
@@ -905,7 +1195,7 @@
 
   /* What deleting this perfume would also remove — for the confirm dialog. */
   function deletionImpact(perfumeId) {
-    var id = asInt(perfumeId, 'perfumeId');
+    var id = asPerfumeId(perfumeId, 'perfumeId');
     var pairs = load().combinations.filter(function (c) {
       return c.perfume_id_a === id || c.perfume_id_b === id;
     });
@@ -935,7 +1225,7 @@
   }
 
   function deletePerfume(perfumeId) {
-    var id = asInt(perfumeId, 'perfumeId');
+    var id = asPerfumeId(perfumeId, 'perfumeId');
     var current = load();
     if (!perfumesById()[id]) fail('no perfume with id ' + id);
 
@@ -971,6 +1261,7 @@
 
   Sillage.Store = {
     SCHEMA_VERSION: SCHEMA_VERSION,
+    UPGRADABLE_FROM: UPGRADABLE_FROM.slice(),
     SUBJECT_PERFUME: SUBJECT_PERFUME,
     SUBJECT_COMBINATION: SUBJECT_COMBINATION,
     PREFERENCE_LEVELS: PREFERENCE_LEVELS,
@@ -989,6 +1280,7 @@
     perfumeTypes: perfumeTypes,
     cleanNotes: cleanNotes,
     logPerfume: logPerfume,
+    updatePerfume: updatePerfume,
     logCombination: logCombination,
     logRating: logRating,
     logPrediction: logPrediction,
@@ -1000,6 +1292,7 @@
     isEmpty: isEmpty,
     perfumes: perfumes,
     perfumesById: perfumesById,
+    brands: brands,
     combinations: combinations,
     combinationsById: combinationsById,
     ratingEvents: ratingEvents,
@@ -1014,6 +1307,15 @@
     identify: identify,
     prepareImport: prepareImport,
     applyImport: applyImport,
+    matchesImport: matchesImport,
+    onSave: onSave,
+    onReload: onReload,
+    olderCopies: olderCopies,
+    exportOlderCopy: exportOlderCopy,
+    STORAGE_KEY: STORAGE_KEY,
+    codePrefix: codePrefix,
+    nextCode: nextCode,
+    ID_PATTERN: ID_PATTERN,
     reset: reset,
     deletePerfume: deletePerfume,
     deleteCombination: deleteCombination,

@@ -47,8 +47,10 @@ from .schema import (
     PreferenceDeclaration,
     RatingEvent,
     ValidationError,
+    next_code,
     now_stamp,
     parse_notes,
+    RETIRED_VALUES_FILE,
 )
 from .store import REPO_ROOT, RatingLog
 
@@ -56,6 +58,7 @@ LEGACY_MODEL_VERSION = "legacy-heuristic"
 
 # Where the legacy file has historically lived, best candidate first.
 LEGACY_CANDIDATES = (
+    REPO_ROOT / "userdata" / "legacy" / "sillage_log.csv",
     REPO_ROOT / "sillage_log.csv",
     REPO_ROOT / "jh-sillage_perfume-data.csv",
     REPO_ROOT / "data" / "sillage_log.csv",
@@ -63,6 +66,7 @@ LEGACY_CANDIDATES = (
 
 # The legacy onboarding form wrote one of these.
 LEGACY_PROFILE_CANDIDATES = (
+    REPO_ROOT / "userdata" / "legacy" / "taste_profile.json",
     REPO_ROOT / "taste_profile.json",
     REPO_ROOT / "smell-profile.json",
     REPO_ROOT / "model" / "smell-profile.json",
@@ -73,7 +77,6 @@ LEGACY_FIELD_MAP = {
     "scent_name": "name",
     "scent_family": "perfume_type",
     "scent_medium": "perfume_medium",
-    "scent_strength": "perfume_strength",
 }
 
 
@@ -86,6 +89,7 @@ class MigrationReport:
     predictions: int = 0
     profile_source: Path | None = None
     preferences: int = 0
+    retired: int = 0
     skipped: list[str] = field(default_factory=list)
 
     def render(self) -> str:
@@ -97,6 +101,8 @@ class MigrationReport:
             f"  ratings     {self.ratings}",
             f"  predictions {self.predictions}",
         ]
+        if self.retired:
+            lines.append(f"  kept aside  {self.retired} note/strength value(s) -> {RETIRED_VALUES_FILE}")
         if self.profile_source or self.preferences:
             lines.append(f"  profile     {self.profile_source or '— none found —'}")
             lines.append(f"  preferences {self.preferences}")
@@ -254,11 +260,13 @@ def migrate(
     with source.open(newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
 
-    next_perfume_id = 1
-    used_ids: set[int] = set()
+    # Ids are codes (BEL-01), clear of any already in the log.
+    used_ids: list[str] = list(log.perfumes_by_id())
     perfume_rows: list[dict[str, str]] = []
     rating_rows: list[dict[str, str]] = []
     prediction_rows: list[dict[str, str]] = []
+
+    retired: list[tuple[str, str, str]] = []
 
     for line_no, row in enumerate(rows, start=2):  # line 1 is the header
         if not any((v or "").strip() for v in row.values()):
@@ -270,7 +278,6 @@ def migrate(
             top_notes=parse_notes(row.get("top_notes")),
             middle_notes=parse_notes(row.get("middle_notes")),
             base_notes=parse_notes(row.get("base_notes")),
-            comment=(row.get("notes") or "").strip(),
             logged_at=_iso(row.get("created_at", "")) or now_stamp(),
         )
         try:
@@ -279,18 +286,18 @@ def migrate(
             report.skipped.append(f"line {line_no}: {exc}")
             continue
 
-        # Keep the legacy id when it is usable, so anything referencing it still
-        # resolves; otherwise assign the next free one.
-        legacy_id = _number(row.get("id"))
-        candidate = int(legacy_id) if legacy_id and legacy_id > 0 else 0
-        if candidate <= 0 or candidate in used_ids:
-            while next_perfume_id in used_ids:
-                next_perfume_id += 1
-            candidate = next_perfume_id
-        used_ids.add(candidate)
+        # Nothing outside this file referenced the legacy numeric ids, so each
+        # perfume simply gets the next code for its brand, in file order.
+        candidate = next_code(perfume.brand, used_ids)
+        used_ids.append(candidate)
         perfume.perfume_id = candidate
         perfume.logged_at = perfume.logged_at or now_stamp()
         perfume_rows.append(perfume.to_row())
+        # Free-text notes and strength have no column any more; keep what was written.
+        for column, legacy_column in (("comment", "notes"), ("perfume_strength", "scent_strength")):
+            value = (row.get(legacy_column) or "").strip()
+            if value:
+                retired.append((candidate, column, value))
 
         actual = _number(row.get("actual_rating"))
         if actual is not None:
@@ -321,6 +328,7 @@ def migrate(
             prediction_rows.append(prediction.to_row())
 
     report.perfumes = len(perfume_rows)
+    report.retired = len(retired)
     report.ratings = len(rating_rows)
     report.predictions = len(prediction_rows)
 
@@ -332,6 +340,7 @@ def migrate(
         ):
             for out_row in out_rows:
                 log._append_row(path, fields_, out_row)
+        log.keep_retired_values(retired)
 
     return report
 

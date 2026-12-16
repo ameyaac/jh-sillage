@@ -13,6 +13,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Windows consoles default to cp1252, which cannot print the section headers.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 TESTS = Path(__file__).resolve().parent
 REPO = TESTS.parent
 

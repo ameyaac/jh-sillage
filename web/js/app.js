@@ -18,6 +18,11 @@
    * several (a spicy woody oriental is all three), so this is a list, not one value. */
   var families = [];
   var pendingImport = null;
+  /* perfume_id being edited, or null when the form logs a new entry. */
+  var editingId = null;
+  /* Log view state: search text and current page (1-based). */
+  var logQuery = '';
+  var logPage = 1;
 
   function $(id) { return document.getElementById(id); }
 
@@ -62,6 +67,7 @@
     renderLog();
     renderPrediction();
     if (Sillage.Layering) Sillage.Layering.render();
+    if (Sillage.Preferences) Sillage.Preferences.render();
   }
 
   /* Snapshot first, so Undo puts back exactly what was there — including the
@@ -97,6 +103,7 @@
         plural(impact.pairs, 'layering pair') + ' that use it, and their ratings.');
       if (!ok) return;
     }
+    if (editingId === id) clearForm();
     deleteWithUndo(function () { return Store.deletePerfume(id); }, function (removed) {
       return 'Deleted ' + name +
         (removed.combinations ? ' and ' + plural(removed.combinations, 'pair') : '') + '.';
@@ -106,6 +113,75 @@
   function deletePair(id) {
     deleteWithUndo(function () { return Store.deleteCombination(id); }, function () {
       return 'Pair deleted.';
+    });
+  }
+
+  /* ── brand autocomplete ─────────────────────────────────────────────────── */
+
+  /* Inline type-ahead from brands already in the log, no popup: typing "Ch" fills
+   * in "Chanel" with "anel" selected. Keep typing to override it, Tab / → / Enter to
+   * accept, Backspace or Esc to drop it. Most-used brands win when several match. */
+  function brandMatch(prefix) {
+    var key = prefix.toLowerCase();
+    if (!key) return null;
+    return Store.brands().filter(function (name) {
+      return name.toLowerCase().indexOf(key) === 0 && name.length > prefix.length;
+    })[0] || null;
+  }
+
+  /* Typed "dior" when the log already has "Dior"? Use the existing spelling, so one
+   * house doesn't end up split across two brand names. */
+  function canonicalBrand(value) {
+    var typed = String(value || '').trim().replace(/\s+/g, ' ');
+    if (!typed) return '';
+    var key = typed.toLowerCase();
+    return Store.brands().filter(function (name) {
+      return name.toLowerCase() === key;
+    })[0] || typed;
+  }
+
+  function initBrandAutocomplete() {
+    var input = $('brandName');
+    var typed = null;   /* what the user typed, while a suggestion is showing */
+
+    function suggesting() {
+      return typed !== null && input.selectionEnd === input.value.length &&
+        input.selectionStart === typed.length && input.selectionStart < input.selectionEnd;
+    }
+
+    input.addEventListener('input', function (event) {
+      typed = null;
+      /* Only complete when adding text at the end — never on delete or paste-over. */
+      if (event.isComposing || !/^insert/.test(event.inputType || 'insertText')) return;
+      if (input.selectionStart !== input.value.length) return;
+      var prefix = input.value;
+      var match = brandMatch(prefix);
+      if (!match) return;
+      typed = prefix;
+      input.value = prefix + match.slice(prefix.length);
+      input.setSelectionRange(prefix.length, input.value.length);
+    });
+
+    input.addEventListener('keydown', function (event) {
+      if (!suggesting()) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        input.value = typed;
+        typed = null;
+      } else if (event.key === 'Tab' || event.key === 'ArrowRight' || event.key === 'Enter') {
+        /* Accept: take the stored spelling in full and put the cursor at the end.
+         * Tab still moves on to the next field; Enter just accepts, not submit. */
+        if (event.key === 'Enter') event.preventDefault();
+        input.value = canonicalBrand(input.value);
+        input.setSelectionRange(input.value.length, input.value.length);
+        typed = null;
+      }
+    });
+
+    input.addEventListener('blur', function () {
+      typed = null;
+      var fixed = canonicalBrand(input.value);
+      if (fixed !== input.value) input.value = fixed;
     });
   }
 
@@ -332,7 +408,39 @@
     makeTagInput['redraw_' + layer] = redraw;
   }
 
+  function setEditMode(id) {
+    editingId = id;
+    var perfume = id === null ? null : Store.perfumesById()[id];
+    $('formTitle').textContent = perfume ? 'Edit ' + id : 'Log a Perfume';
+    $('saveBtnLabel').textContent = perfume ? 'Save Changes' : 'Save & Log Entry';
+    $('clearBtn').textContent = perfume ? 'Cancel Edit' : 'Clear Form';
+    $('perfumeForm').classList.toggle('is-editing', !!perfume);
+  }
+
+  function startEdit(id) {
+    var perfume = Store.perfumesById()[id];
+    if (!perfume) return;
+    $('brandName').value = perfume.brand || '';
+    $('scentName').value = perfume.name || '';
+    $('perfumeMedium').value = perfume.perfume_medium || '';
+    families = Store.perfumeTypes(perfume).slice();
+    renderFamilies();
+    tags.top = (perfume.top_notes || []).slice();
+    tags.mid = (perfume.middle_notes || []).slice();
+    tags.base = (perfume.base_notes || []).slice();
+    ['top', 'mid', 'base'].forEach(function (layer) { makeTagInput['redraw_' + layer](); });
+    setEditMode(id);
+    renderPrediction();
+    if (root.location.hash && root.location.hash !== '#log') {
+      root.history.pushState(null, '', '#log');
+      showView('log');
+    }
+    $('perfumeForm').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    $('brandName').focus({ preventScroll: true });
+  }
+
   function clearForm() {
+    setEditMode(null);
     $('brandName').value = '';
     $('scentName').value = '';
     $('perfumeMedium').value = '';
@@ -389,13 +497,22 @@
   }
 
   function deleteButton(attr, id, label) {
-    return '<button type="button" class="btn-delete" ' + attr + '="' + id + '" title="' +
+    return '<button type="button" class="btn-delete" ' + attr + '="' + esc(id) + '" title="' +
       esc(label) + '" aria-label="' + esc(label) + '">' +
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
       'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
       '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>' +
       '<path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>' +
       '<span class="btn-delete-label">Delete</span></button>';
+  }
+
+  function editButton(id, label) {
+    return '<button type="button" class="btn-edit" data-edit-perfume="' + esc(id) + '" title="' +
+      esc(label) + '" aria-label="' + esc(label) + '">' +
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+      'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>' +
+      '<span class="btn-edit-label">Edit</span></button>';
   }
 
   function familyChips(perfume) {
@@ -423,14 +540,30 @@
     if (!perfumes.length) {
       tbody.innerHTML = '<tr><td colspan="12" class="empty-log">' +
         'No entries yet — log your first perfume above ✨</td></tr>';
+      renderPager(0, 0, 1, 1);
       return;
     }
 
-    tbody.innerHTML = perfumes.slice().reverse().map(function (p) {
+    var matches = perfumes.slice().reverse().filter(function (p) {
+      return matchesQuery(p, logQuery);
+    });
+    var pageSize = Number($('logPageSize').value) || 20;
+    var pages = Math.max(1, Math.ceil(matches.length / pageSize));
+    logPage = Math.min(Math.max(1, logPage), pages);
+    var start = (logPage - 1) * pageSize;
+    renderPager(matches.length, start, pageSize, pages);
+
+    if (!matches.length) {
+      tbody.innerHTML = '<tr><td colspan="12" class="empty-log">No entries match \u201c' +
+        esc(logQuery) + '\u201d.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = matches.slice(start, start + pageSize).map(function (p) {
       var rating = ratings[p.perfume_id] ? ratings[p.perfume_id].rating : null;
       var predicted = predictions[p.perfume_id] ? predictions[p.perfume_id].value : null;
       return '<tr>' +
-        td('#', String(p.perfume_id), 'cell-id') +
+        td('ID', '<code class="perfume-code">' + esc(p.perfume_id) + '</code>', 'cell-id') +
         td('Brand', cell(p.brand), 'cell-brand') +
         td('Scent', cell(p.name), 'cell-name') +
         td('Families', familyChips(p), 'cell-families') +
@@ -440,19 +573,27 @@
         td('Predicted', predicted === null ? '<span class="cell-faint">—</span>' :
           '<strong>' + predicted.toFixed(1) + '</strong>', 'cell-predicted') +
         td('Your rating', '<select class="rating-select' + (rating === null ? ' is-unrated' : '') +
-          '" data-perfume-id="' + p.perfume_id + '" aria-label="Your rating for ' +
+          '" data-perfume-id="' + esc(p.perfume_id) + '" aria-label="Your rating for ' +
           esc(p.name || 'entry ' + p.perfume_id) + '">' + ratingOptions(rating) + '</select>',
           'cell-rating') +
         td('Verdict', badge(rating), 'cell-verdict') +
         td('Logged', cell((p.logged_at || '').slice(0, 10)), 'cell-date') +
-        td('', deleteButton('data-delete-perfume', p.perfume_id,
-          'Delete ' + (p.name || 'entry ' + p.perfume_id)), 'cell-actions') +
+        td('', '<span class="row-actions">' +
+          editButton(p.perfume_id, 'Edit ' + (p.name || 'entry ' + p.perfume_id)) +
+          deleteButton('data-delete-perfume', p.perfume_id,
+          'Delete ' + (p.name || 'entry ' + p.perfume_id)) + '</span>', 'cell-actions') +
         '</tr>';
     }).join('');
 
+    tbody.querySelectorAll('[data-edit-perfume]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        startEdit(btn.getAttribute('data-edit-perfume'));
+      });
+    });
+
     tbody.querySelectorAll('[data-delete-perfume]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        confirmDeletePerfume(Number(btn.getAttribute('data-delete-perfume')));
+        confirmDeletePerfume(btn.getAttribute('data-delete-perfume'));
       });
     });
 
@@ -461,7 +602,7 @@
         if (!select.value) return; /* clearing a rating would mean deleting an event */
         try {
           Store.logRating({
-            perfumeId: Number(select.dataset.perfumeId),
+            perfumeId: select.dataset.perfumeId,
             rating: Number(select.value)
           });
         } catch (err) {
@@ -473,6 +614,199 @@
         showToast('Rating saved. The model now has ' + Store.summary().rated + ' of your ratings.');
       });
     });
+  }
+
+  function norm(text) {
+    return String(text || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
+
+  /* Every word must appear somewhere: "dior woody" finds Dior perfumes tagged Woody. */
+  function matchesQuery(p, query) {
+    var words = norm(query).split(/\s+/).filter(Boolean);
+    if (!words.length) return true;
+    var hay = norm([
+      p.perfume_id, p.brand, p.name, p.perfume_medium,
+      Store.perfumeTypes(p).join(' '),
+      (p.top_notes || []).join(' '), (p.middle_notes || []).join(' '), (p.base_notes || []).join(' ')
+    ].join(' '));
+    return words.every(function (w) { return hay.indexOf(w) !== -1; });
+  }
+
+  function renderPager(total, start, pageSize, pages) {
+    var pager = $('logPager');
+    pager.hidden = total <= pageSize;
+    if (pager.hidden) { pager.innerHTML = ''; return; }
+
+    /* First, last, and a window around the current page, with gaps as "…". */
+    var shown = [];
+    for (var n = 1; n <= pages; n++) {
+      if (n === 1 || n === pages || Math.abs(n - logPage) <= 1) shown.push(n);
+      else if (shown[shown.length - 1] !== '…') shown.push('…');
+    }
+    function btn(label, page, extra) {
+      var disabled = page < 1 || page > pages || page === logPage;
+      return '<button type="button" class="pager-btn' + (extra || '') + '" data-page="' + page + '"' +
+        (disabled ? ' disabled' : '') + (page === logPage && !extra ? ' aria-current="page"' : '') +
+        '>' + label + '</button>';
+    }
+    pager.innerHTML =
+      '<span class="pager-info">' + (start + 1) + '–' + Math.min(start + pageSize, total) +
+      ' of ' + total + '</span><span class="pager-buttons">' +
+      btn('‹ Prev', logPage - 1, ' pager-step') +
+      shown.map(function (n) {
+        return n === '…' ? '<span class="pager-gap">…</span>' : btn(String(n), n);
+      }).join('') +
+      btn('Next ›', logPage + 1, ' pager-step') + '</span>';
+  }
+
+  function initLogTools() {
+    var search = $('logSearch');
+    search.addEventListener('input', function () {
+      logQuery = search.value;
+      logPage = 1;
+      renderLog();
+    });
+    $('logPageSize').addEventListener('change', function () { logPage = 1; renderLog(); });
+    $('logPager').addEventListener('click', function (event) {
+      var b = event.target.closest('[data-page]');
+      if (!b || b.disabled) return;
+      logPage = Number(b.dataset.page);
+      renderLog();
+      $('logTable').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }
+
+  /* ── storage folder ──────────────────────────────────────────────────────── */
+
+  function clock(date) {
+    return date ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+  }
+
+  function storageButton(action, label, primary) {
+    return '<button type="button" class="' + (primary ? 'btn-primary' : 'btn-secondary') +
+      '" data-storage="' + action + '">' + label + '</button>';
+  }
+
+  function countLine(c) {
+    return plural(c.perfumes, 'perfume') + ', ' + plural(c.ratings || c.rating_events || 0, 'rating') +
+      (c.combinations ? ', ' + plural(c.combinations, 'pair') : '');
+  }
+
+  function renderStorage() {
+    var Sync = Sillage.Sync;
+    var status = $('storageStatus'), actions = $('storageActions'), btn = $('storageBtn');
+    if (!Sync || !status) return;
+    var s = Sync.state();
+    var folder = s.folder ? '<strong>' + esc(s.folder) + '</strong>' : '';
+    var text = '', buttons = '', tone = 'off', title = '';
+
+    switch (s.status) {
+      case 'unsupported':
+        text = 'This browser can\u2019t save to a folder — that needs <strong>Chrome</strong> or ' +
+          '<strong>Edge</strong>. Your log is in this browser only, so use <em>Download my log</em> below to keep a copy.';
+        title = 'Storage folder: not available in this browser';
+        break;
+      case 'off':
+        text = 'Not connected. Your log is in this browser only.';
+        buttons = storageButton('choose', 'Choose folder\u2026', true);
+        title = 'Storage folder: not connected';
+        break;
+      case 'connecting':
+        text = 'Connecting to ' + (folder || 'the folder') + '\u2026';
+        title = 'Storage folder: connecting';
+        break;
+      case 'needs-permission':
+        text = 'Last time you saved to ' + (folder || 'a folder') + '. The browser needs your OK ' +
+          'again before the page can write to it — changes since then are safe in this browser.';
+        buttons = storageButton('reconnect', 'Reconnect', true) + storageButton('disconnect', 'Forget folder');
+        tone = 'warn';
+        title = 'Storage folder: click to reconnect';
+        break;
+      case 'connected':
+        text = 'Saving to ' + folder + (s.lastSaved ? ' · last saved ' + clock(s.lastSaved) : ' · up to date') + '.';
+        buttons = storageButton('choose', 'Change folder\u2026') + storageButton('disconnect', 'Disconnect');
+        tone = 'ok';
+        title = 'Storage folder: saving to ' + s.folder;
+        break;
+      case 'conflict':
+        tone = 'warn';
+        title = 'Storage folder: needs a decision';
+        var c = s.conflict;
+        if (c.reason === 'invalid') {
+          var lines = [];
+          Object.keys(c.rejected).forEach(function (t) { lines = lines.concat(c.rejected[t].rejected); });
+          lines = lines.concat(c.unrecognised.map(function (n) { return 'not a Sillage table: ' + n; }));
+          text = 'Some rows in ' + folder + ' don\u2019t pass validation, so the page won\u2019t write ' +
+            'there until they\u2019re fixed (or you choose to replace the folder\u2019s files).' +
+            '<details><summary>Show the problems</summary><pre>' + esc(lines.join('\n')) + '</pre></details>';
+          buttons = storageButton('retry', 'Check again', true) +
+            storageButton('use-browser', 'Replace folder with this browser\u2019s log') +
+            storageButton('disconnect', 'Disconnect');
+        } else {
+          text = (c.reason === 'external'
+            ? 'The files in ' + folder + ' changed outside the page (Python or an editor) while you had unsaved changes here.'
+            : folder + ' and this browser hold different logs.') +
+            '<ul class="storage-compare"><li><span>Folder</span><span>' + countLine(c.folder) + '</span></li>' +
+            '<li><span>This browser</span><span>' + countLine(c.browser) + '</span></li></ul>' +
+            'Which one should be kept? The other is replaced.';
+          buttons = storageButton('use-folder', 'Keep the folder\u2019s log', true) +
+            storageButton('use-browser', 'Keep this browser\u2019s log') +
+            storageButton('disconnect', 'Disconnect');
+        }
+        break;
+      default:
+        text = 'Couldn\u2019t use the folder: ' + esc(s.message);
+        buttons = storageButton('choose', 'Choose another folder\u2026', true) + storageButton('disconnect', 'Disconnect');
+        tone = 'warn';
+        title = 'Storage folder: problem';
+    }
+
+    status.innerHTML = '<span class="storage-dot is-' + tone + '" aria-hidden="true"></span><div>' + text + '</div>';
+    actions.innerHTML = buttons;
+    if (btn) {
+      btn.hidden = !s.supported;
+      btn.className = 'btn-icon storage-btn is-' + tone;
+      btn.title = title;
+      btn.setAttribute('aria-label', title);
+    }
+  }
+
+  function initStorage() {
+    var Sync = Sillage.Sync;
+    if (!Sync) return;
+    Sync.onChange(function (event) {
+      if (event.type === 'loaded') {
+        refreshAll();
+        if (event.reason === 'external') showToast('Picked up changes made outside the page.');
+        else showToast('Loaded ' + plural(event.perfumes, 'perfume') + ' from the storage folder.');
+      }
+      renderStorage();
+    });
+
+    $('storageActions').addEventListener('click', function (event) {
+      var b = event.target.closest('[data-storage]');
+      if (!b) return;
+      var action = b.dataset.storage;
+      if (action === 'choose') Sync.choose();
+      else if (action === 'reconnect' || action === 'retry') Sync.reconnect();
+      else if (action === 'disconnect') Sync.disconnect();
+      else if (action === 'use-folder') {
+        if (root.confirm('Replace the log in this browser with the folder\u2019s?')) Sync.useFolder();
+      } else if (action === 'use-browser') {
+        if (root.confirm('Overwrite the CSVs in the folder with this browser\u2019s log?\n\n' +
+          'Whatever the folder holds now is replaced.')) Sync.useBrowser();
+      }
+    });
+
+    /* Topbar shortcut: reconnecting needs a click anyway, so make it this one. */
+    $('storageBtn').addEventListener('click', function () {
+      if (Sync.state().status === 'needs-permission') { Sync.reconnect(); return; }
+      if (root.location.hash !== '#backup') root.history.pushState(null, '', '#backup');
+      showView('backup');
+    });
+
+    renderStorage();
+    Sync.init();
   }
 
   /* ── backup and restore ──────────────────────────────────────────────────── */
@@ -504,6 +838,38 @@
     showToast('Downloading ' + files.length + ' CSVs — keep them together.');
   }
 
+  /* Older copies of the log left in this browser by earlier versions (see
+   * Store.olderCopies). Shown only when there are any. */
+  function renderOlderCopies() {
+    var box = $('olderCopies');
+    if (!box) return;
+    var copies = Store.olderCopies();
+    box.hidden = !copies.length;
+    if (!copies.length) return;
+    $('olderCopiesList').innerHTML = copies.map(function (c) {
+      return '<li><div><strong>' + esc(c.key.replace('sillage.log.', '')) + '</strong> — ' +
+        plural(c.perfumes, 'perfume') + ', ' + plural(c.ratings, 'rating') +
+        (c.combinations ? ', ' + plural(c.combinations, 'pair') : '') +
+        (c.latest ? '<br><span class="cell-faint">last change ' + esc(c.latest.replace('T', ' ')) + '</span>' : '') +
+        '</div><button type="button" class="btn-secondary" data-older-copy="' + esc(c.key) + '">Download CSVs</button></li>';
+    }).join('');
+  }
+
+  function initOlderCopies() {
+    var list = $('olderCopiesList');
+    if (!list) return;
+    list.addEventListener('click', function (event) {
+      var b = event.target.closest('[data-older-copy]');
+      if (!b) return;
+      var files = Store.exportOlderCopy(b.getAttribute('data-older-copy'));
+      files.forEach(function (file, index) {
+        root.setTimeout(function () { download(file.name, file.text); }, index * 350);
+      });
+      showToast('Downloading ' + files.length + ' CSVs from that copy — restore them below to use it.');
+    });
+    renderOlderCopies();
+  }
+
   function renderImportReport(report) {
     var target = $('transferReport');
     if (!report) { target.innerHTML = ''; return; }
@@ -530,6 +896,11 @@
     target.innerHTML =
       '<p><strong>' + report.accepted + ' rows</strong> ready to load' +
       (report.rejected ? ', <span class="bad">' + report.rejected + ' rejected</span>' : '') + '.</p>' +
+      (report.retired
+        ? '<p class="cell-faint">' + plural(report.retired, 'old perfume comment or strength value') +
+          ' won\u2019t be kept — those columns were removed. Import with Python ' +
+          '(<code>python -m data.portable import</code>) to have them saved aside.</p>'
+        : '') +
       '<ul>' + rows.join('') + '</ul>' +
       (problems.length
         ? '<details><summary>Why rows were rejected</summary><pre>' +
@@ -648,17 +1019,22 @@
         return;
       }
 
-      var perfume;
+      var perfume, wasEditing = editingId;
+      var fields = {
+        brand: canonicalBrand($('brandName').value),
+        name: $('scentName').value,
+        perfume_type: families.slice(),
+        perfume_medium: $('perfumeMedium').value,
+        top_notes: tags.top,
+        middle_notes: tags.mid,
+        base_notes: tags.base
+      };
       try {
-        perfume = Store.logPerfume({
-          brand: $('brandName').value,
-          name: $('scentName').value,
-          perfume_type: families.slice(),
-          perfume_medium: $('perfumeMedium').value,
-          top_notes: tags.top,
-          middle_notes: tags.mid,
-          base_notes: tags.base
-        });
+        if (wasEditing !== null) {
+          perfume = Store.updatePerfume(wasEditing, fields);
+        } else {
+          perfume = Store.logPerfume(fields);
+        }
       } catch (err) {
         showToast(err.message);
         return;
@@ -674,7 +1050,10 @@
 
       renderLog();
       clearForm();
-      showToast('Saved. Rate it in the log once you have actually worn it.');
+      if (Sillage.Layering) Sillage.Layering.render();
+      showToast(wasEditing !== null
+        ? 'Changes saved. Your ratings for it are kept.'
+        : 'Saved. Rate it in the log once you have actually worn it.');
     });
   }
 
@@ -729,6 +1108,38 @@
 
   /* The sticky score panel sits just under the topbar, whose height changes with
    * the font scale and when the menu wraps — so measure it rather than guess. */
+  /* Narrow screens: Download, Restore and Appearance live in a "more" menu. On
+   * wide screens the same buttons sit in the bar and the toggle is hidden by CSS,
+   * so this only has to open, close and dismiss the menu. */
+  function initTopbarMenu() {
+    var btn = $('moreBtn'), menu = $('topbarMenu');
+    if (!btn || !menu) return;
+    function setOpen(open) {
+      menu.classList.toggle('is-open', open);
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    function isOpen() { return menu.classList.contains('is-open'); }
+    btn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      setOpen(!isOpen());
+      if (isOpen()) {
+        var first = menu.querySelector('button');
+        if (first) first.focus();
+      }
+    });
+    /* Picking an item closes the menu; the item's own handler still runs. */
+    menu.addEventListener('click', function (event) {
+      if (event.target.closest('button')) setOpen(false);
+    });
+    document.addEventListener('click', function (event) {
+      if (isOpen() && !menu.contains(event.target) && event.target !== btn) setOpen(false);
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && isOpen()) { setOpen(false); btn.focus(); }
+    });
+    root.addEventListener('resize', function () { if (isOpen()) setOpen(false); });
+  }
+
   function trackTopbarHeight() {
     var bar = document.querySelector('.topbar');
     if (!bar) return;
@@ -742,8 +1153,20 @@
   function init() {
     initTheme();
     trackTopbarHeight();
+    initTopbarMenu();
     initForm();
+    initBrandAutocomplete();
     initTransfer();
+    initLogTools();
+    initStorage();
+    initOlderCopies();
+    /* Another tab saved the log: show its version, and let the storage folder
+     * notice that the files now match. */
+    Store.onReload(function () {
+      refreshAll();
+      if (Sillage.Sync) Sillage.Sync.checkOutside();
+      showToast('Updated with changes from another tab.');
+    });
     initMobileScore();
     initNav();
     if (Sillage.Preferences) {

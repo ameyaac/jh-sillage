@@ -2,7 +2,7 @@
 
 The log is five append-only tables, not one mutable one:
 
-    perfumes.csv      immutable compositions
+    perfumes.csv      compositions (the page may correct a row in place, same id)
     combinations.csv  two perfumes worn together, by reference
     ratings.csv       ratings the user actually gave, as timestamped events
     predictions.csv   what the model said, when, and with which feature spec
@@ -38,7 +38,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 17
 
 # The version goes up with every release, so it also names the app version.
 # Versions this code can open and upgrade in place. Every upgrade so far is additive:
@@ -48,7 +48,26 @@ SCHEMA_VERSION = 6
 #   v3 -> v4 no format change: layering page, deleting entries, themes.
 #   v4 -> v5 no format change: Appearance became a centred dialog.
 #   v5 -> v6 no format change: Appearance dialog flows as one column.
-UPGRADABLE_FROM = frozenset({1, 2, 3, 4, 5})
+#   v6 -> v7 no format change: perfumes can be edited in place.
+#   v7 -> v8 no format change: log search and pages, searchable long dropdowns.
+#   v8 -> v9 no format change: brand name autocomplete.
+#   v9 -> v10 no format change: brand autocomplete is inline type-ahead from the log.
+#   v10 -> v11 no format change: the page can save straight into this directory.
+#   v11 -> v12 no format change: top bar overflow menu on narrow screens.
+#   v12 -> v13 perfumes.csv drops the unused perfume_strength column. Older files
+#            are rewritten without it on open; any non-empty value is kept by
+#            appending "strength: <value>" to that perfume's comment.
+#   v13 -> v14 perfumes.csv also drops the unused comment column. Older files are
+#            rewritten without it on open; any filled-in strength or comment is
+#            saved to legacy/retired-perfume-fields.csv first, never discarded.
+#   v14 -> v15 perfumes.csv gained perfume_code (e.g. BEL-01).
+#   v15 -> v16 the code becomes perfume_id itself; perfume_code is gone.
+#            combinations.csv and the perfume rows of ratings.csv and
+#            predictions.csv are rewritten to point at the codes. Older files are
+#            converted on open (and on import), using upgrade_perfume_ids.
+#   v16 -> v17 no format change: the page's CSS/JS links carry ?v=<version> so
+#            browsers stop serving stale copies after an update.
+UPGRADABLE_FROM = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
 
 # Note lists share one CSV cell, joined by this character. Notes containing it are
 # rejected at write time rather than silently mangled at read time.
@@ -66,13 +85,183 @@ PERFUME_FIELDS = [
     "name",
     "perfume_type",
     "perfume_medium",
-    "perfume_strength",
     "top_notes",
     "middle_notes",
     "base_notes",
-    "comment",
     "logged_at",
 ]
+
+# Columns a table used to have. Reading still accepts them so old files and
+# backups keep working; writing never produces them.
+RETIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "perfumes": ("perfume_strength", "comment", "perfume_code"),
+}
+
+# ── perfume ids ──
+# From v16 a perfume's id IS its code: BEL-01 — the first three letters/digits of
+# the brand, then a per-prefix counter of at least two base-36 characters (01..09,
+# 0A..0Z, 10..ZZ, then 100), which sorts correctly as text. Brands sharing a prefix
+# share the counter, so an id is always unique. Given once, never changed — not even
+# if the brand is edited. Combinations, ratings and predictions point at it.
+# Mirrored exactly in web/js/store.js.
+ID_PATTERN = re.compile(r"^[A-Z0-9]{3}-[0-9A-Z]{2,}$")
+CODE_PATTERN = ID_PATTERN  # older name
+_BASE36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def code_prefix(brand: str) -> str:
+    import unicodedata
+
+    plain = unicodedata.normalize("NFKD", brand or "")
+    letters = "".join(ch for ch in plain if ch.isascii() and ch.isalnum()).upper()
+    if not letters:
+        return "XXX"
+    return (letters + "XX")[:3]
+
+
+def _to_base36(n: int) -> str:
+    out = ""
+    while n:
+        n, r = divmod(n, 36)
+        out = _BASE36[r] + out
+    return out.rjust(2, "0")
+
+
+def _from_base36(text: str) -> int:
+    n = 0
+    for ch in text:
+        n = n * 36 + _BASE36.index(ch)
+    return n
+
+
+def next_code(brand: str, existing) -> str:
+    """The next free id for this brand, given every id already in use."""
+    prefix = code_prefix(brand)
+    highest = 0
+    for code in existing:
+        code = str(code or "")
+        if ID_PATTERN.match(code) and code[:3] == prefix:
+            highest = max(highest, _from_base36(code[4:]))
+    return f"{prefix}-{_to_base36(highest + 1)}"
+
+
+def perfume_id(value) -> str:
+    """Normalise and check a perfume id (BEL-01)."""
+    text = str(value if value is not None else "").strip().upper()
+    if not ID_PATTERN.match(text):
+        raise ValidationError(f"perfume id {value!r} is not like BEL-01")
+    return text
+
+
+def _numeric_order(value: str):
+    try:
+        return (0, int(value))
+    except ValueError:
+        return (1, 0)
+
+
+def upgrade_perfume_ids(tables: dict, reserved=()) -> tuple[dict, dict, list]:
+    """Rewrite numeric perfume ids (before v16) to codes, everywhere they appear.
+
+    `tables` maps table name -> list of CSV row dicts (strings). Returns
+    (new tables, {old id: new id}, retired values as (new id, column, value)).
+    A row's existing v15 `perfume_code` is reused as its new id; the rest get the
+    next code for their brand in old-id order. Rows already using codes are left
+    alone. `reserved` are ids already taken elsewhere (e.g. the log being imported
+    into). Retired columns are dropped and their filled-in values returned.
+    """
+    perfumes = [dict(r) for r in tables.get("perfumes") or []]
+    used = [str(c) for c in reserved]
+    mapping: dict[str, str] = {}
+
+    def clean(value) -> str:
+        return str(value or "").strip().upper()
+
+    pending = []
+    for row in perfumes:
+        old = clean(row.get("perfume_id"))
+        if ID_PATTERN.match(old) and old not in used:
+            mapping.setdefault(old, old)
+            used.append(old)
+            continue
+        code = clean(row.get("perfume_code"))
+        if ID_PATTERN.match(code) and code not in used and old not in mapping:
+            mapping[old] = code
+            used.append(code)
+            continue
+        pending.append(row)
+    for row in sorted(pending, key=lambda r: _numeric_order(clean(r.get("perfume_id")))):
+        old = clean(row.get("perfume_id"))
+        if old in mapping:
+            continue  # a duplicate id; validation will reject the second row
+        mapping[old] = next_code(row.get("brand", ""), used)
+        used.append(mapping[old])
+
+    retired = []
+    for row in perfumes:
+        old = clean(row.get("perfume_id"))
+        row["perfume_id"] = mapping.get(old, old)
+        row.pop("perfume_code", None)
+        for column, value in retired_values("perfumes", row):
+            retired.append((row["perfume_id"], column, value))
+        for column in RETIRED_FIELDS["perfumes"]:
+            row.pop(column, None)
+
+    def remap(value):
+        key = clean(value)
+        return mapping.get(key, value)
+
+    out = dict(tables)
+    out["perfumes"] = perfumes if "perfumes" in tables else tables.get("perfumes")
+    if tables.get("combinations") is not None:
+        out["combinations"] = [
+            {**r, "perfume_id_a": remap(r.get("perfume_id_a")), "perfume_id_b": remap(r.get("perfume_id_b"))}
+            for r in tables["combinations"]
+        ]
+    for name in ("ratings", "predictions"):
+        if tables.get(name) is not None:
+            out[name] = [
+                {**r, "subject_id": remap(r.get("subject_id"))}
+                if (r.get("subject_type") or SUBJECT_PERFUME).strip().lower() == SUBJECT_PERFUME
+                else dict(r)
+                for r in tables[name]
+            ]
+    if "perfumes" not in tables:
+        out.pop("perfumes", None)
+    return out, {k: v for k, v in mapping.items() if k != v}, retired
+
+
+def needs_id_upgrade(perfume_rows: list[dict]) -> bool:
+    return any(
+        "perfume_code" in r or not ID_PATTERN.match(str(r.get("perfume_id") or "").strip().upper())
+        for r in perfume_rows
+    )
+
+
+# Columns added later: a file from before them is still the same table.
+ADDED_FIELDS: dict[str, tuple[str, ...]] = {}
+
+# Where filled-in values of retired columns are kept, relative to the log directory.
+RETIRED_VALUES_FILE = "legacy/retired-perfume-fields.csv"
+RETIRED_VALUE_FIELDS = ["perfume_id", "field", "value", "saved_at"]
+
+
+def retired_values(table: str, row: dict[str, str]) -> list[tuple[str, str]]:
+    """The (column, value) pairs a row still carries in retired columns, non-empty only.
+
+    Nothing in the app used perfume_strength or a perfume's comment, but if an old
+    file did fill one in, the caller saves it to RETIRED_VALUES_FILE rather than
+    letting it disappear with the column.
+    """
+    out = []
+    for column in RETIRED_FIELDS.get(table, ()):
+        if column == "perfume_code":
+            continue  # became perfume_id itself; nothing to keep aside
+        value = (row.get(column) or "").strip()
+        if value:
+            out.append((column, value))
+    return out
+
 
 COMBINATION_FIELDS = [
     "combination_id",
@@ -294,16 +483,11 @@ class Perfume:
     # ``perfume_types`` for the list form.
     perfume_type: str = ""
     perfume_medium: str = ""
-    # Optional. Carried through from the legacy schema's `scent_strength` so
-    # migration is lossless; the feature layer may project it as an ordinal.
-    perfume_strength: str = ""
     top_notes: list[str] = field(default_factory=list)
     middle_notes: list[str] = field(default_factory=list)
     base_notes: list[str] = field(default_factory=list)
-    # Free-text journaling. Never a model input — it exists so the log can hold
-    # what the user wrote without the feature layer being tempted to parse it.
-    comment: str = ""
-    perfume_id: int | None = None
+    # BEL-01 — see "perfume ids" above. None until the store assigns it.
+    perfume_id: str | None = None
     logged_at: str = ""
 
     def validated(self) -> "Perfume":
@@ -317,12 +501,10 @@ class Perfume:
             name=self.name.strip(),
             perfume_type=format_notes(clean_families(self.perfume_type)),
             perfume_medium=self.perfume_medium.strip(),
-            perfume_strength=self.perfume_strength.strip(),
             top_notes=top,
             middle_notes=middle,
             base_notes=base,
-            comment=self.comment.strip(),
-            perfume_id=self.perfume_id,
+            perfume_id=perfume_id(self.perfume_id) if self.perfume_id is not None else None,
             logged_at=self.logged_at,
         )
 
@@ -357,27 +539,23 @@ class Perfume:
             "name": self.name,
             "perfume_type": self.perfume_type,
             "perfume_medium": self.perfume_medium,
-            "perfume_strength": self.perfume_strength,
             "top_notes": format_notes(self.top_notes),
             "middle_notes": format_notes(self.middle_notes),
             "base_notes": format_notes(self.base_notes),
-            "comment": self.comment,
             "logged_at": self.logged_at,
         }
 
     @classmethod
     def from_row(cls, row: dict[str, str]) -> "Perfume":
         return cls(
-            perfume_id=int(row["perfume_id"]),
+            perfume_id=str(row["perfume_id"]).strip().upper(),
             brand=row.get("brand", ""),
             name=row.get("name", ""),
             perfume_type=row.get("perfume_type", ""),
             perfume_medium=row.get("perfume_medium", ""),
-            perfume_strength=row.get("perfume_strength", ""),
             top_notes=parse_notes(row.get("top_notes")),
             middle_notes=parse_notes(row.get("middle_notes")),
             base_notes=parse_notes(row.get("base_notes")),
-            comment=row.get("comment", ""),
             logged_at=row.get("logged_at", ""),
         )
 
@@ -395,15 +573,15 @@ class Combination:
     `applied_first` carries the order that actually matters perceptually.
     """
 
-    perfume_id_a: int
-    perfume_id_b: int
+    perfume_id_a: str
+    perfume_id_b: str
     applied_first: str = ""
     comment: str = ""
     combination_id: int | None = None
     created_at: str = ""
 
     def validated(self) -> "Combination":
-        a, b = int(self.perfume_id_a), int(self.perfume_id_b)
+        a, b = perfume_id(self.perfume_id_a), perfume_id(self.perfume_id_b)
         if a == b:
             raise ValidationError(f"a combination needs two different perfumes (got {a} twice)")
         applied = (self.applied_first or "").strip().lower()
@@ -426,11 +604,11 @@ class Combination:
         )
 
     @property
-    def member_ids(self) -> tuple[int, int]:
+    def member_ids(self) -> tuple[str, str]:
         return (self.perfume_id_a, self.perfume_id_b)
 
     @property
-    def first_applied_id(self) -> int | None:
+    def first_applied_id(self) -> str | None:
         """The perfume that went on the skin first, if recorded."""
         if self.applied_first == "a":
             return self.perfume_id_a
@@ -456,8 +634,8 @@ class Combination:
     def from_row(cls, row: dict[str, str]) -> "Combination":
         return cls(
             combination_id=int(row["combination_id"]),
-            perfume_id_a=int(row["perfume_id_a"]),
-            perfume_id_b=int(row["perfume_id_b"]),
+            perfume_id_a=str(row["perfume_id_a"]).strip().upper(),
+            perfume_id_b=str(row["perfume_id_b"]).strip().upper(),
             applied_first=row.get("applied_first", ""),
             comment=row.get("comment", ""),
             created_at=row.get("created_at", ""),
@@ -540,16 +718,25 @@ class PreferenceDeclaration:
         )
 
 
-def _validate_subject(subject_type: str, subject_id: int) -> tuple[str, int]:
+def _validate_subject(subject_type: str, subject_id) -> tuple[str, "str | int"]:
+    """A perfume subject is a perfume id (BEL-01); a combination one is a number."""
     kind = (subject_type or "").strip().lower()
     if kind not in SUBJECT_TYPES:
         raise ValidationError(
             f"subject_type must be one of {SUBJECT_TYPES}, got {subject_type!r}"
         )
+    if kind == SUBJECT_PERFUME:
+        return kind, perfume_id(subject_id)
     try:
         return kind, int(subject_id)
     except (TypeError, ValueError):
         raise ValidationError(f"subject_id {subject_id!r} is not an id") from None
+
+
+def _parse_subject_id(row: dict[str, str]):
+    kind = (row.get("subject_type") or SUBJECT_PERFUME).strip().lower()
+    raw = str(row["subject_id"]).strip()
+    return raw.upper() if kind == SUBJECT_PERFUME else int(raw)
 
 
 @dataclass
@@ -559,7 +746,7 @@ class RatingEvent:
     The subject is either a perfume or a combination; both use the same 1–5 scale.
     """
 
-    subject_id: int
+    subject_id: "str | int"
     rating: float
     subject_type: str = SUBJECT_PERFUME
     context: str = ""
@@ -592,7 +779,7 @@ class RatingEvent:
         return self.subject_type == SUBJECT_PERFUME
 
     @property
-    def perfume_id(self) -> int | None:
+    def perfume_id(self) -> str | None:
         """Convenience for the common case. None when this rates a combination."""
         return self.subject_id if self.is_perfume else None
 
@@ -615,7 +802,7 @@ class RatingEvent:
         return cls(
             rating_id=int(row["rating_id"]),
             subject_type=row.get("subject_type", SUBJECT_PERFUME),
-            subject_id=int(row["subject_id"]),
+            subject_id=_parse_subject_id(row),
             rating=float(row["rating"]),
             context=row.get("context", ""),
             rated_at=row.get("rated_at", ""),
@@ -630,7 +817,7 @@ class Prediction:
     version can be held accountable for what it claimed.
     """
 
-    subject_id: int
+    subject_id: "str | int"
     value: float
     subject_type: str = SUBJECT_PERFUME
     interval_low: float | None = None
@@ -661,7 +848,7 @@ class Prediction:
         )
 
     @property
-    def perfume_id(self) -> int | None:
+    def perfume_id(self) -> str | None:
         return self.subject_id if self.subject_type == SUBJECT_PERFUME else None
 
     @property
@@ -692,7 +879,7 @@ class Prediction:
         return cls(
             prediction_id=int(row["prediction_id"]),
             subject_type=row.get("subject_type", SUBJECT_PERFUME),
-            subject_id=int(row["subject_id"]),
+            subject_id=_parse_subject_id(row),
             value=float(row["value"]),
             interval_low=opt("interval_low"),
             interval_high=opt("interval_high"),

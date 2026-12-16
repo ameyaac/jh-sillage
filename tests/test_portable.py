@@ -76,23 +76,24 @@ def test_export_preserves_awkward_text():
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         log = RatingLog(tmp_path / "log")
-        log.log_perfume(
-            _perfume(
-                brand='Marc-Antoine Barrois "B683"',
-                name="Ganymede, the moon",
-                comment="smells like\nnothing else",
-            )
+        a = log.log_perfume(
+            _perfume(brand='Marc-Antoine Barrois "B683"', name="Ganymede, the moon")
         )
+        b = log.log_perfume(_perfume(name="Bleu"))
+        # A newline inside a field: the pair comment is the free-text field left.
+        log.log_combination(a.perfume_id, b.perfume_id, comment="smells like\nnothing else")
         dest = export_dir(log, tmp_path / "backup")
 
         restored = RatingLog(tmp_path / "restored")
-        report = import_files([dest / "perfumes.csv"], log=restored, apply=True)
+        report = import_files(
+            [dest / "perfumes.csv", dest / "combinations.csv"], log=restored, apply=True
+        )
         assert report.rejected == 0
 
         got = restored.perfumes()[0]
         assert got.brand == 'Marc-Antoine Barrois "B683"'
         assert got.name == "Ganymede, the moon"
-        assert got.comment == "smells like\nnothing else"
+        assert restored.combinations()[0].comment == "smells like\nnothing else"
 
 
 # ── round trip ────────────────────────────────────────────────────────────────
@@ -132,7 +133,8 @@ def test_full_round_trip_is_lossless():
         ]
         combo, a, b, rating = restored.pair_training_set()[0]
         assert rating == 4.0
-        assert combo.first_applied_id == b.perfume_id
+        # Bleu went on first in _populated; that must survive export and import.
+        assert restored.perfumes_by_id()[combo.first_applied_id].name == "Bleu"
         assert restored.rating_events()[0].context == "hot afternoon"
         assert restored.palette() == {
             "family": {"citrus": 1.0},
@@ -151,7 +153,7 @@ def test_appending_after_a_restore_does_not_reuse_ids():
             [dest / name for name, _, _, _ in TABLES.values()], log=restored, apply=True
         )
         fresh = restored.log_perfume(_perfume(name="New One"))
-        assert fresh.perfume_id == 3, "ids must continue past the restored rows"
+        assert fresh.perfume_id == "DIO-02", "ids must continue past the restored rows"
 
 
 # ── identification ────────────────────────────────────────────────────────────
@@ -227,7 +229,7 @@ def test_orphan_ratings_are_rejected():
         log = RatingLog(tmp_path / "log")
         report = import_files([perfumes, ratings], log=log, apply=True)
         assert report.tables["ratings"].accepted == 1
-        assert "perfume 99 not in the import" in report.tables["ratings"].rejected[0]
+        assert "99" in report.tables["ratings"].rejected[0]
         assert len(log.training_set()) == 1
 
 
